@@ -509,7 +509,11 @@ pub extern "C" fn rust_pg_probe_max_connections(
 
     let conninfo = format!(
         "host={} port={} dbname={} user={} password={} connect_timeout=3",
-        host_s, port, db_s, user_s, pass_s
+        host_s,
+        port,
+        db_s,
+        user_s,
+        crate::pg_password::conninfo_value(pass_s)
     );
     let c_conninfo = match std::ffi::CString::new(conninfo) {
         Ok(s) => s,
@@ -574,7 +578,11 @@ pub extern "C" fn rust_pg_probe_idle_timeouts(
 
     let conninfo = format!(
         "host={} port={} dbname={} user={} password={} connect_timeout=3",
-        host_s, port, db_s, user_s, pass_s
+        host_s,
+        port,
+        db_s,
+        user_s,
+        crate::pg_password::conninfo_value(pass_s)
     );
     let c_conninfo = match std::ffi::CString::new(conninfo) {
         Ok(s) => s,

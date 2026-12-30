@@ -192,7 +192,7 @@ pub extern "C" fn rust_pg_client_init() {
             let host = CString::new(cfg.host.clone()).ok();
             let db = CString::new(cfg.database.clone()).ok();
             let user = CString::new(cfg.user.clone()).ok();
-            let pass = CString::new(cfg.password.clone()).ok();
+            let pass = CString::new(crate::pg_password::current_password(&cfg.password)).ok();
             if let (Some(h), Some(d), Some(u), Some(p)) = (host, db, user, pass) {
                 rust_pg_probe_max_connections(
                     h.as_ptr(),
@@ -247,7 +247,7 @@ pub extern "C" fn rust_pg_client_init() {
             let host = CString::new(cfg.host.clone()).ok();
             let db = CString::new(cfg.database.clone()).ok();
             let user = CString::new(cfg.user.clone()).ok();
-            let pass = CString::new(cfg.password.clone()).ok();
+            let pass = CString::new(crate::pg_password::current_password(&cfg.password)).ok();
             if let (Some(h), Some(d), Some(u), Some(p)) = (host, db, user, pass) {
                 idle_timeout = rust_pg_align_idle_timeout_with_server(
                     idle_timeout,

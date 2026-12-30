@@ -220,14 +220,18 @@ pub(crate) fn cbuf_to_str(buf: &[c_char]) -> &str {
     unsafe { CStr::from_ptr(buf.as_ptr()).to_str().unwrap_or("") }
 }
 
+/// The connection string a connection is opened with now. The password is
+/// asked for each time (`pg_password`): the one the process started with, or
+/// what `PLEX_PG_PASSWORD_FILE` holds at this moment.
 pub(crate) fn build_conninfo(cfg: &PgConnConfig) -> CString {
+    let password = crate::pg_password::current_password(cbuf_to_str(&cfg.password));
     let conninfo = format!(
         "host={} port={} dbname={} user={} password={} connect_timeout=5 keepalives=1 keepalives_idle=30 keepalives_interval=10 keepalives_count=3",
         cbuf_to_str(&cfg.host),
         cfg.port,
         cbuf_to_str(&cfg.database),
         cbuf_to_str(&cfg.user),
-        cbuf_to_str(&cfg.password)
+        crate::pg_password::conninfo_value(&password)
     );
     let safe = conninfo.replace('\0', "");
     CString::new(safe).unwrap_or_else(|_| CString::new(" ").unwrap())

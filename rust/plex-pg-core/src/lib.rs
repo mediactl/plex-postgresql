@@ -66,6 +66,7 @@ pub mod pg_client_stmt_cache;
 pub mod pg_config;
 pub mod pg_logging;
 pub mod pg_mem_telemetry;
+mod pg_password;
 pub mod pg_query_cache;
 pub mod pg_statement;
 /// plex-pg-core: SQLite → PostgreSQL SQL translation, caching, statement lifecycle & more

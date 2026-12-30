@@ -20,6 +20,7 @@ use super::{
 };
 use crate::log_debug_lazy;
 use crate::log_info_lazy;
+use crate::pg_password::{conninfo_value, current_password};
 
 fn conn_error_string(pg_conn: *mut PGconn) -> String {
     if pg_conn.is_null() {
@@ -34,18 +35,22 @@ fn conn_error_string(pg_conn: *mut PGconn) -> String {
     }
 }
 
+/// The connection string a connection is opened with now. The password is
+/// asked for each time (`pg_password`): the one the process started with, or
+/// what `PLEX_PG_PASSWORD_FILE` holds at this moment.
 pub(super) fn build_conninfo(cfg: &ConnConfig, with_keepalives: bool) -> String {
+    let password = conninfo_value(&current_password(&cfg.password));
     if with_keepalives {
         format!(
             "host={} port={} dbname={} user={} password={} \
              connect_timeout=5 keepalives=1 keepalives_idle=30 \
              keepalives_interval=10 keepalives_count=3",
-            cfg.host, cfg.port, cfg.database, cfg.user, cfg.password
+            cfg.host, cfg.port, cfg.database, cfg.user, password
         )
     } else {
         format!(
             "host={} port={} dbname={} user={} password={} connect_timeout=5",
-            cfg.host, cfg.port, cfg.database, cfg.user, cfg.password
+            cfg.host, cfg.port, cfg.database, cfg.user, password
         )
     }
 }

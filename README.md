@@ -323,6 +323,7 @@ Use this command to migrate an existing Plex library to PostgreSQL:
 | `PLEX_PG_DATABASE` | plex | Database name |
 | `PLEX_PG_USER` | plex | Database user |
 | `PLEX_PG_PASSWORD` | (empty) | Database password |
+| `PLEX_PG_PASSWORD_FILE` | (unset) | A file that holds the database password, read each time a connection is opened: a mounted Kubernetes Secret's key, say. A role whose password is rotated is then followed without restarting Plex; the sessions that are open stay open. `PLEX_PG_PASSWORD` stands while the file is absent or empty |
 | `PLEX_PG_SCHEMA` | plex | Schema name |
 | `PLEX_PG_POOL_SIZE` | 50 | Initial connection pool size |
 | `PLEX_PG_POOL_MAX` | (inherits `PLEX_PG_POOL_SIZE`) | Runtime pool cap; auto-aligned to PostgreSQL `max_connections` at startup |
