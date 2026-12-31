@@ -177,7 +177,7 @@ pub fn translate(sqlite_sql: &str) -> Result<Translation, String> {
         pipeline.apply(stmt, &mut ctx);
     }
 
-    let sql = stmts.iter().map(emit::emit).collect::<Vec<_>>().join("; ");
+    let sql = stmts.iter_mut().map(emit::emit).collect::<Vec<_>>().join("; ");
 
     let validation_mode =
         parse_output_validation_mode(env_utils::env_string(VALIDATE_MODE_ENV).as_deref());

@@ -100,82 +100,11 @@ pub(crate) fn exec_via_postgres(
                 libc::pthread_self() as *mut c_void
             ));
             let mut conn_guard = PthreadMutexGuard::lock(&mut pg.mutex as *mut _);
-            if !pg.conn.is_null() {
-                crate::libpq_helpers::rust_pq_reset(pg.conn);
-                crate::pg_client::txn::forget_connection(pg_conn);
-                if crate::libpq_helpers::rust_pq_status(pg.conn) != CONNECTION_OK {
-                    log_error("EXEC: PQreset failed, trying fresh PQconnectdb...");
-                    crate::pg_client::rust_stmt_cache_clear(pg_conn as *mut c_void);
-                    crate::libpq_helpers::rust_pq_finish(pg.conn);
-                    pg.conn = std::ptr::null_mut();
-
-                    let rcfg = pg_config_get();
-                    if rcfg.is_null() {
-                        pg.is_pg_active = 0;
-                        conn_guard.unlock();
-                        EXEC_PG_CONN_ERROR.with(|c| c.set(1));
-                        return SQLITE_ERROR;
-                    }
-                    let cfg = &*rcfg;
-                    let new_conn = connect_new(cfg);
-                    if crate::libpq_helpers::rust_pq_status(new_conn) == CONNECTION_OK {
-                        pg.conn = new_conn;
-                        pg.is_pg_active = 1;
-                        log_info("EXEC: fresh connection succeeded (reconnected)");
-                        apply_pg_session_settings(pg.conn, cfg, pg.db_path.as_ptr());
-                    } else {
-                        log_error(&format!(
-                            "EXEC: fresh connection also failed: {}",
-                            cstr_to_string_or(
-                                crate::libpq_helpers::rust_pq_error_message(new_conn),
-                                "(null)"
-                            )
-                        ));
-                        crate::libpq_helpers::rust_pq_finish(new_conn);
-                        pg.is_pg_active = 0;
-                        conn_guard.unlock();
-                        EXEC_PG_CONN_ERROR.with(|c| c.set(1));
-                        return SQLITE_ERROR;
-                    }
-                } else {
-                    log_error("EXEC: PQreset succeeded, connection recovered");
-                }
-                let cfg = pg_config_get();
-                if !cfg.is_null() {
-                    apply_pg_session_settings(pg.conn, &*cfg, pg.db_path.as_ptr());
-                }
-            } else {
-                let rcfg = pg_config_get();
-                if rcfg.is_null() {
-                    pg.is_pg_active = 0;
-                    conn_guard.unlock();
-                    EXEC_PG_CONN_ERROR.with(|c| c.set(1));
-                    return SQLITE_ERROR;
-                }
-                let cfg = &*rcfg;
-                let new_conn = connect_new(cfg);
-                if crate::libpq_helpers::rust_pq_status(new_conn) == CONNECTION_OK {
-                    pg.conn = new_conn;
-                    pg.is_pg_active = 1;
-                    log_error("EXEC: fresh connection from NULL succeeded");
-                    let cfg2 = pg_config_get();
-                    if !cfg2.is_null() {
-                        apply_pg_session_settings(pg.conn, &*cfg2, pg.db_path.as_ptr());
-                    }
-                } else {
-                    log_error(&format!(
-                        "EXEC: fresh connection from NULL failed: {}",
-                        cstr_to_string_or(
-                            crate::libpq_helpers::rust_pq_error_message(new_conn),
-                            "(null)"
-                        )
-                    ));
-                    crate::libpq_helpers::rust_pq_finish(new_conn);
-                    pg.is_pg_active = 0;
-                    conn_guard.unlock();
-                    EXEC_PG_CONN_ERROR.with(|c| c.set(1));
-                    return SQLITE_ERROR;
-                }
+            if let Err(msg) = crate::db_interpose_conn_utils::recover_connection(pg_conn, "EXEC") {
+                log_error(&msg);
+                conn_guard.unlock();
+                EXEC_PG_CONN_ERROR.with(|c| c.set(1));
+                return SQLITE_ERROR;
             }
             conn_guard.unlock();
             // The connection is back; a transaction that was open on it is
@@ -227,11 +156,12 @@ pub(crate) fn exec_via_postgres(
                 let mut exec_pg_sql = trans.sql;
                 let sql_bytes = CStr::from_ptr(exec_sql).to_bytes();
 
-                if starts_with_icase_bytes(sql_bytes, b"INSERT")
-                    && !contains_bytes(CStr::from_ptr(trans.sql).to_bytes(), b"RETURNING")
-                {
-                    let base = cstr_to_string_or(trans.sql, "");
-                    let sql = format!("{base} RETURNING id");
+                let base = cstr_to_string_or(trans.sql, "");
+                let suffix = starts_with_icase_bytes(sql_bytes, b"INSERT")
+                    .then(|| crate::upsert::insert_suffix(&base))
+                    .flatten();
+                if let Some(suffix) = suffix {
+                    let sql = format!("{base} {suffix}");
                     owned_insert = malloc_cstring(&sql);
                     if !owned_insert.is_null() {
                         exec_pg_sql = owned_insert;

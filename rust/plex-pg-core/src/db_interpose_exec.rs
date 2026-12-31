@@ -4,8 +4,7 @@ mod support;
 
 use crate::db_interpose_common::stderr_ptr;
 use crate::db_interpose_conn_utils::{
-    apply_pg_session_settings, connect_new, cstr_prefix, cstr_to_string_or, log_error, log_info,
-    PgConnConfig, PthreadMutexGuard,
+    cstr_prefix, cstr_to_string_or, log_error, PthreadMutexGuard,
 };
 use crate::ffi_types::sqlite3;
 use crate::libpq_helpers::PGresult;
@@ -67,7 +66,6 @@ extern "C" {
     >;
 
     fn rewrite_blobs_schema_migrations(sql: *const c_char, db_path: *const c_char) -> *mut c_char;
-    fn pg_config_get() -> *mut PgConnConfig;
     fn sql_translate(sql: *const c_char) -> SqlTranslation;
     fn sql_translation_free(result: *mut SqlTranslation);
 }

@@ -44,7 +44,53 @@ pub(crate) unsafe fn set_metadata_result_state(
     pg_stmt.metadata_only_result = 1;
 }
 
+/// Makes the statement's column metadata available before its first step.
+///
+/// SOCI asks for the columns before it steps, so this is where a connection
+/// whose PostgreSQL session has ended is first noticed. The step brings such
+/// a connection back; this did not until 2026-12-31, and left the statement
+/// with no columns: the step then reconnected and read its rows, and Plex
+/// answered 500, "Column 'metadata_items_id' not found". So the connection
+/// is brought back here as well, and the metadata asked for once more.
 pub(crate) fn ensure_pg_result_for_metadata(pg_stmt: *mut PgStmt) -> bool {
+    let mut used: *mut PgConnection = ptr::null_mut();
+    if fetch_metadata(pg_stmt, &mut used) {
+        return true;
+    }
+    !used.is_null()
+        && unsafe { session_brought_back(pg_stmt, used) }
+        && fetch_metadata(pg_stmt, &mut used)
+}
+
+/// Whether metadata that could not be had on `conn` is worth asking for
+/// again: its session had ended and is back. Not when the session is fine
+/// (PostgreSQL refused the statement itself), nor when the statement's
+/// transaction went with the session: that is refused until Plex ends it.
+unsafe fn session_brought_back(pg_stmt: *mut PgStmt, conn: *mut PgConnection) -> bool {
+    {
+        let c = &mut *conn;
+        let _conn_guard = PthreadMutexGuard::lock(&mut c.mutex as *mut _);
+        if c.streaming_active.load(Ordering::SeqCst) != 0
+            || (!c.conn.is_null() && crate::libpq_helpers::rust_pq_status(c.conn) == CONNECTION_OK)
+        {
+            return false;
+        }
+        if let Err(msg) = crate::db_interpose_conn_utils::recover_connection(conn, "METADATA") {
+            log_error(&msg);
+            return false;
+        }
+    }
+    let shadow = (&*pg_stmt).shadow_stmt;
+    shadow.is_null()
+        || !crate::pg_client::txn::is_lost(crate::db_interpose_step::call_sqlite3_db_handle(shadow))
+}
+
+const CONNECTION_OK: c_int = 0;
+
+/// One attempt at the metadata. `used` is the connection it was asked on,
+/// and stays null when nothing was sent.
+fn fetch_metadata(pg_stmt: *mut PgStmt, used: &mut *mut PgConnection) -> bool {
+    *used = ptr::null_mut();
     if pg_stmt.is_null() {
         return false;
     }
@@ -57,10 +103,7 @@ pub(crate) fn ensure_pg_result_for_metadata(pg_stmt: *mut PgStmt) -> bool {
     if pg_stmt_ref.num_cols > 0 {
         return true;
     }
-    if pg_stmt_ref.pg_sql.is_null()
-        || pg_stmt_ref.conn().is_null()
-        || unsafe { (*pg_stmt_ref.conn()).conn.is_null() }
-    {
+    if pg_stmt_ref.pg_sql.is_null() || pg_stmt_ref.conn().is_null() {
         return false;
     }
 
@@ -86,6 +129,9 @@ pub(crate) fn ensure_pg_result_for_metadata(pg_stmt: *mut PgStmt) -> bool {
             exec_conn = thread_conn;
         }
     }
+    if unsafe { (*exec_conn).conn.is_null() } {
+        return false;
+    }
 
     if unsafe { (&*exec_conn).streaming_active.load(Ordering::SeqCst) != 0 } {
         log_debug_lazy!(
@@ -105,6 +151,10 @@ pub(crate) fn ensure_pg_result_for_metadata(pg_stmt: *mut PgStmt) -> bool {
         );
         return false;
     }
+    if ec.conn.is_null() {
+        return false;
+    }
+    *used = exec_conn;
 
     crate::libpq_helpers::rust_pq_set_nonblocking(ec.conn, 0);
     while crate::libpq_helpers::rust_pq_is_busy(ec.conn) != 0 {

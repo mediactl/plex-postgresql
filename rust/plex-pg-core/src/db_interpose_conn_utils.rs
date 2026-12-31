@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 
 use crate::ffi_types::PgConnection;
 use crate::libpq_helpers::{PGcancel, PGconn, PGresult};
@@ -50,30 +50,6 @@ pub(crate) fn statement_timeout_sql(guide: bool) -> &'static str {
     } else {
         STATEMENT_TIMEOUT_SQL
     }
-}
-
-/// Whether `db_path` names a Live TV guide, whose connection runs with no
-/// statement timeout.
-///
-/// # Safety
-/// `db_path` is NUL-terminated or null, as a [`PgConnection`]'s `db_path` is.
-pub(crate) unsafe fn is_guide_path(db_path: *const c_char) -> bool {
-    !db_path.is_null()
-        && crate::db_interpose_helpers::epg_schema_for_path(
-            crate::db_interpose_helpers::cstr_to_str_or_empty(db_path),
-        )
-        .is_some()
-}
-
-/// Whether a read on the connection whose database is `db_path` first
-/// resets the session's statement timeout: a library connection (pooled,
-/// shared by handles) does, a guide's or a load's own connection does not --
-/// it was set to no timeout at its connect and serves nothing else.
-///
-/// # Safety
-/// `db_path` is NUL-terminated or null, as a [`PgConnection`]'s `db_path` is.
-pub(crate) unsafe fn read_resets_timeout(db_path: *const c_char) -> bool {
-    !is_guide_path(db_path)
 }
 
 #[repr(C)]
@@ -276,6 +252,113 @@ pub(crate) unsafe fn apply_pg_session_settings(
     }
 }
 
+const CONNECTION_OK: c_int = 0;
+
+extern "C" {
+    fn pg_config_get() -> *mut PgConnConfig;
+}
+
+/// How [`recover_connection`] brought a connection back.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Recovered {
+    /// `PQreset` reached the server again.
+    Reset,
+    /// The reset failed and a connection made from nothing took its place.
+    Fresh,
+}
+
+/// What a connection whose session is new again has to be given back: the
+/// session's settings, the socket's timeout, and a statement cache that
+/// names nothing, since the new backend has prepared nothing.
+///
+/// The three places that recover a connection in place each did part of
+/// this. The write path set nothing after a reset that worked, so the
+/// connection went on with PostgreSQL's defaults -- for a Live TV guide's
+/// handle a search path of `"$user", public`, which is the library's schema
+/// wherever the role and the schema share a name: the guide's statements
+/// then read and wrote the library's tables. None of them cleared the
+/// statement cache after such a reset, so the first statement the shim
+/// believed prepared failed with `prepared statement "ps_..." does not
+/// exist`, which is what the first request after PostgreSQL came back was
+/// answered 500 for.
+///
+/// # Safety
+/// `conn` is a live [`PgConnection`] whose mutex the caller holds.
+pub(crate) unsafe fn session_restored(conn: *mut PgConnection) {
+    if conn.is_null() {
+        return;
+    }
+    crate::pg_client::rust_stmt_cache_clear_local(conn as *mut c_void);
+    let c = &mut *conn;
+    if c.conn.is_null() {
+        return;
+    }
+    crate::pg_client::set_socket_timeout(c.conn);
+    let cfg = pg_config_get();
+    if !cfg.is_null() {
+        apply_pg_session_settings(c.conn, &*cfg, c.db_path.as_ptr());
+    }
+}
+
+/// Brings `conn`'s PostgreSQL session back in place: a `PQreset`, and when
+/// that does not reach the server a connection made from nothing. The
+/// transaction the old session held is forgotten (and recorded as lost to
+/// its handle), and a session that is back is set up by
+/// [`session_restored`]. On failure the connection is left with no session
+/// and `is_pg_active` cleared, and the error is libpq's.
+///
+/// `scope` names the caller in the log ("STEP READ", "STEP WRITE", "EXEC").
+///
+/// # Safety
+/// `conn` is a live [`PgConnection`] whose mutex the caller holds.
+pub(crate) unsafe fn recover_connection(
+    conn: *mut PgConnection,
+    scope: &str,
+) -> Result<Recovered, String> {
+    let c = &mut *conn;
+    if !c.conn.is_null() {
+        log_error(&format!("{scope}: Attempting PQreset..."));
+        crate::libpq_helpers::rust_pq_reset(c.conn);
+    }
+    crate::pg_client::txn::forget_connection(conn);
+    if !c.conn.is_null() && crate::libpq_helpers::rust_pq_status(c.conn) == CONNECTION_OK {
+        log_error(&format!("{scope}: PQreset succeeded, connection recovered"));
+        session_restored(conn);
+        return Ok(Recovered::Reset);
+    }
+    if !c.conn.is_null() {
+        log_error(&format!(
+            "{scope}: PQreset failed, trying fresh PQconnectdb..."
+        ));
+        crate::libpq_helpers::rust_pq_finish(c.conn);
+        c.conn = std::ptr::null_mut();
+    }
+    // Nothing of the old session is left to deallocate.
+    crate::pg_client::rust_stmt_cache_clear_local(conn as *mut c_void);
+    let cfg = pg_config_get();
+    if cfg.is_null() {
+        c.is_pg_active = 0;
+        return Err(format!("{scope}: pg_config_get returned NULL"));
+    }
+    let fresh = connect_new(&*cfg);
+    if crate::libpq_helpers::rust_pq_status(fresh) != CONNECTION_OK {
+        let msg = format!(
+            "{scope}: fresh connection also failed: {}",
+            cstr_to_string_or(crate::libpq_helpers::rust_pq_error_message(fresh), "(null)")
+        );
+        crate::libpq_helpers::rust_pq_finish(fresh);
+        c.is_pg_active = 0;
+        return Err(msg);
+    }
+    c.conn = fresh;
+    c.is_pg_active = 1;
+    log_info(&format!(
+        "{scope}: fresh connection succeeded (reconnected)"
+    ));
+    session_restored(conn);
+    Ok(Recovered::Fresh)
+}
+
 pub fn rust_step_conn_cancel_and_drain(conn: *mut PgConnection, scope_tag: *const c_char) {
     if conn.is_null() {
         return;
@@ -348,50 +431,65 @@ pub fn rust_step_conn_cancel_and_drain(conn: *mut PgConnection, scope_tag: *cons
 mod tests {
     use super::*;
 
+    fn prepared(conn: *mut PgConnection, hash: u64) -> bool {
+        let mut name: *const c_char = std::ptr::null();
+        crate::pg_client::rust_stmt_cache_lookup(conn as *mut c_void, hash, &mut name) != 0
+    }
+
+    #[test]
+    fn a_restored_session_has_nothing_prepared() {
+        // A reset or remade connection is a new backend: what the shim
+        // believed prepared on the old one is not there. Left in the cache,
+        // the first such statement failed "prepared statement does not
+        // exist" and its request with it.
+        let conn =
+            unsafe { libc::calloc(1, std::mem::size_of::<PgConnection>()) as *mut PgConnection };
+        let name = CString::new("ps_restored_session").unwrap();
+        crate::pg_client::rust_stmt_cache_add(conn as *mut c_void, 0x5e55_1011, name.as_ptr(), 1);
+        assert!(prepared(conn, 0x5e55_1011));
+
+        unsafe { session_restored(conn) };
+        assert!(
+            !prepared(conn, 0x5e55_1011),
+            "a statement of the old session is still believed prepared"
+        );
+
+        crate::pg_client::rust_stmt_cache_drop(conn as *mut c_void);
+        unsafe { libc::free(conn as *mut c_void) };
+    }
+
+    #[test]
+    fn a_recovery_that_reaches_no_server_leaves_no_session_and_nothing_prepared() {
+        // No session to reset and none to be made: whatever libpq answers
+        // the connect with is read as a failure here.
+        crate::libpq_helpers::PQ_STATUS_OVERRIDE.with(|c| c.set(Some(1)));
+        let conn =
+            unsafe { libc::calloc(1, std::mem::size_of::<PgConnection>()) as *mut PgConnection };
+        unsafe { (*conn).is_pg_active = 1 };
+        let name = CString::new("ps_lost_session").unwrap();
+        crate::pg_client::rust_stmt_cache_add(conn as *mut c_void, 0x5e55_1012, name.as_ptr(), 1);
+
+        let got = unsafe { recover_connection(conn, "TEST") };
+        crate::libpq_helpers::PQ_STATUS_OVERRIDE.with(|c| c.set(None));
+
+        let msg = got.expect_err("a connection was made from nothing");
+        assert!(msg.starts_with("TEST: "), "{msg}");
+        unsafe {
+            assert!((*conn).conn.is_null());
+            assert_eq!((*conn).is_pg_active, 0);
+        }
+        assert!(!prepared(conn, 0x5e55_1012));
+
+        crate::pg_client::rust_stmt_cache_drop(conn as *mut c_void);
+        unsafe { libc::free(conn as *mut c_void) };
+    }
+
     #[test]
     fn a_guide_runs_with_no_statement_timeout_and_the_library_with_five_minutes() {
         assert_eq!(statement_timeout_sql(true), "SET statement_timeout = 0");
-        let lib = CString::new("/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db").unwrap();
-        let guide = CString::new("/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases/tv.plex.providers.epg.cloud-0ab001b3-182f-4835-897c-43a9ed6797c5.db").unwrap();
-        unsafe {
-            assert!(
-                read_resets_timeout(lib.as_ptr()),
-                "a pooled library connection"
-            );
-            assert!(
-                !read_resets_timeout(guide.as_ptr()),
-                "a guide's own connection"
-            );
-            assert!(read_resets_timeout(std::ptr::null()));
-        }
         assert_eq!(
             statement_timeout_sql(false),
             "SET statement_timeout = '5min'"
         );
-    }
-
-    #[test]
-    fn a_guide_path_is_told_from_the_librarys() {
-        let guide = std::ffi::CString::new(
-            "/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases/tv.plex.providers.epg.cloud-0ab001b3-182f-4835-897c-43a9ed6797c5.db",
-        )
-        .unwrap();
-        let library = std::ffi::CString::new(
-            "/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db",
-        )
-        .unwrap();
-        let load = std::ffi::CString::new(
-            "/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases/tv.plex.providers.epg.cloud-0ab001b3-182f-4835-897c-43a9ed6797c5-loading.db",
-        )
-        .unwrap();
-        unsafe {
-            assert!(is_guide_path(guide.as_ptr()));
-            assert!(
-                is_guide_path(load.as_ptr()),
-                "a load runs with no timeout either"
-            );
-            assert!(!is_guide_path(library.as_ptr()));
-            assert!(!is_guide_path(std::ptr::null()));
-        }
     }
 }

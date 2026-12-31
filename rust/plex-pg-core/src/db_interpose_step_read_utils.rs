@@ -9,10 +9,7 @@ mod reexecution;
 mod support;
 
 use crate::byte_utils::{contains_icase_bytes, cstr_bytes};
-use crate::db_interpose_conn_utils::{
-    apply_pg_session_settings, connect_new, log_debug, log_error, log_info, PgConnConfig,
-    PthreadMutexGuard,
-};
+use crate::db_interpose_conn_utils::{log_debug, log_error, log_info, PthreadMutexGuard};
 use crate::ffi_types::{sqlite3, sqlite3_stmt, PgConnection, PgStmt, StmtGuard};
 use crate::libpq_helpers::PGresult;
 use crate::pg_client::PgErrorClass;
@@ -49,7 +46,6 @@ extern "C" {
     fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqlite3;
     fn platform_print_backtrace(reason: *const c_char, skip_frames: c_int);
     fn pg_exception_note_query(sql: *const c_char);
-    fn pg_config_get() -> *mut PgConnConfig;
 }
 
 #[no_mangle]

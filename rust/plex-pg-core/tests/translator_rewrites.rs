@@ -23,7 +23,7 @@ fn audit_4_a_projection_alias_in_where_is_its_expression() {
     assert_eq!(
         out,
         "SELECT LEAST(begins_at, ends_at) AS minimum_at FROM media_items \
-         WHERE LEAST(begins_at, ends_at) > $1 ORDER BY minimum_at LIMIT 1"
+         WHERE LEAST(begins_at, ends_at) > $1 ORDER BY minimum_at NULLS FIRST LIMIT 1"
     );
 }
 
@@ -100,7 +100,7 @@ fn audit_10_a_qualified_column_collate_nocase_parses_and_lowers() {
     assert_eq!(
         out,
         "SELECT id FROM metadata_items WHERE LOWER(metadata_items.title) = LOWER($1) \
-         ORDER BY LOWER(metadata_items.title_sort)"
+         ORDER BY LOWER(metadata_items.title_sort) NULLS FIRST"
     );
 }
 
@@ -348,6 +348,74 @@ fn audit_18_order_by_is_null_desc_puts_nulls_first() {
     assert_eq!(out, "SELECT * FROM t ORDER BY y NULLS FIRST");
 }
 
+// SQLite sorts NULL below every value and PostgreSQL above it, so a term that
+// does not say where its NULLs go is told SQLite's place: first ascending,
+// last descending. A library sorted by rating or last viewed, descending,
+// began with every item that has neither (the e2e suite's state.null-order).
+#[test]
+fn an_order_states_sqlites_place_for_nulls() {
+    let out = sql(
+        "select id from metadata_items order by rating desc, year, originally_available_at asc",
+    );
+    assert_eq!(
+        out,
+        "SELECT id FROM metadata_items ORDER BY rating DESC NULLS LAST, year NULLS FIRST, originally_available_at ASC NULLS FIRST"
+    );
+    // Plex's own word stands, written or as its IS NULL pattern.
+    let out = sql("select id from t order by a desc nulls first, b is null, b, c nulls last");
+    assert_eq!(
+        out,
+        "SELECT id FROM t ORDER BY a DESC NULLS FIRST, b NULLS LAST, c NULLS LAST"
+    );
+    // A subquery's order decides which rows its LIMIT keeps.
+    let out = sql("select id from t where id in (select id from u order by seen desc limit 3)");
+    assert_eq!(
+        out,
+        "SELECT id FROM t WHERE id IN (SELECT id FROM u ORDER BY seen DESC NULLS LAST LIMIT 3)"
+    );
+}
+
+// What Plex never leaves NULL is left as it is, so an index read in order
+// still answers it: a row's id, when it was added, an airing's channel and
+// start; and a count or an IS NULL test, which have no NULL to place.
+#[test]
+fn an_order_by_what_is_never_null_is_left_alone() {
+    let out = sql("select id from metadata_items order by metadata_items.added_at desc, metadata_items.id asc, media_items.width desc limit 5");
+    assert_eq!(
+        out,
+        "SELECT id FROM metadata_items ORDER BY metadata_items.added_at DESC, metadata_items.id ASC, media_items.width DESC NULLS LAST LIMIT 5"
+    );
+    let out =
+        sql("select id from media_items order by media_items.channel_id, media_items.begins_at");
+    assert_eq!(
+        out,
+        "SELECT id FROM media_items ORDER BY media_items.channel_id, media_items.begins_at"
+    );
+    let out = sql("select id from t order by id desc");
+    assert_eq!(out, "SELECT id FROM t ORDER BY id DESC");
+    let out = sql("select t.id from t order by t.id, t.\"id\" desc, (t.id)");
+    assert_eq!(out, "SELECT t.id FROM t ORDER BY t.id, t.\"id\" DESC, t.id");
+    let out = sql("select a from t order by a is null");
+    assert_eq!(out, "SELECT a FROM t ORDER BY a IS NULL");
+}
+
+// In a statement with a GROUP BY too: the pass there added NULLS FIRST
+// whatever the direction, which for a descending term is the wrong end (On
+// Deck's `ORDER BY max(viewed_at) DESC` among them).
+#[test]
+fn a_grouped_statements_descending_order_puts_nulls_last() {
+    let out = sql("select guid, max(viewed_at) from metadata_item_views group by guid order by max(viewed_at) desc");
+    assert!(
+        out.ends_with("ORDER BY max(viewed_at) DESC NULLS LAST"),
+        "{out}"
+    );
+    let out = sql("select guid, max(viewed_at) from metadata_item_views group by guid order by max(viewed_at)");
+    assert!(
+        out.ends_with("ORDER BY max(viewed_at) NULLS FIRST"),
+        "{out}"
+    );
+}
+
 // ─── #9: LIMIT off, n and UPDATE … LIMIT keep their placeholders in order ───
 
 #[test]
@@ -371,7 +439,7 @@ fn audit_9_update_limit_keeps_the_set_placeholders_ahead_of_the_where() {
     let t = translate("update t set a = :a where b = :b order by c limit 2 returning id").unwrap();
     assert_eq!(
         t.sql,
-        "UPDATE t SET a = $1 WHERE ctid IN (SELECT ctid FROM t WHERE b = $2 ORDER BY c LIMIT 2) RETURNING id"
+        "UPDATE t SET a = $1 WHERE ctid IN (SELECT ctid FROM t WHERE b = $2 ORDER BY c NULLS FIRST LIMIT 2) RETURNING id"
     );
     assert_eq!(
         t.param_names,
@@ -488,7 +556,7 @@ fn a_pattern_match_on_a_nocase_column_compares_under_icu_root() {
 fn collate_icu_root_is_the_schemas_icu_collation() {
     let t = translate("select id from metadata_items where library_section_id = ? order by metadata_items.title_sort collate icu_root asc, title collate unicode").unwrap();
     assert!(
-        t.sql.contains("ORDER BY (metadata_items.title_sort) COLLATE plex.icu_root ASC, title COLLATE plex.icu_root"),
+        t.sql.contains("ORDER BY (metadata_items.title_sort) COLLATE plex.icu_root ASC NULLS FIRST, title COLLATE plex.icu_root NULLS FIRST"),
         "sql={}",
         t.sql
     );
@@ -592,18 +660,16 @@ fn a_join_that_names_a_later_alias_gets_that_join_moved_ahead_of_it() {
          JOIN media_parts ON media_parts.media_item_id = media_items.id \
          JOIN play_queue_generators ON play_queue_generators.metadata_item_id = grandchildren.id AND play_queue_generators.playlist_id = 1667 \
          LEFT JOIN metadata_item_settings ON metadata_item_settings.guid = metadata_items.guid AND metadata_item_settings.account_id = 1 \
-         WHERE metadata_items.id IN (1, 2) ORDER BY metadata_items.title_sort"
+         WHERE metadata_items.id IN (1, 2) ORDER BY metadata_items.title_sort NULLS FIRST"
     );
 }
 
 #[test]
 fn joins_in_scope_order_are_left_in_their_order() {
-    let out = sql(
-        "select media_items.id from metadata_items \
+    let out = sql("select media_items.id from metadata_items \
          left join metadata_item_settings on metadata_item_settings.guid=metadata_items.guid \
          join media_items on media_items.metadata_item_id=metadata_items.id \
-         join media_parts on media_parts.media_item_id=media_items.id where media_parts.id=?",
-    );
+         join media_parts on media_parts.media_item_id=media_items.id where media_parts.id=?");
     assert_eq!(
         out,
         "SELECT media_items.id FROM metadata_items \
@@ -645,12 +711,10 @@ fn a_qualifier_no_join_defines_moves_nothing() {
 #[test]
 fn a_hoisted_join_takes_its_own_definers_with_it() {
     // grandchildren needs children, which is defined after it too.
-    let out = sql(
-        "select 1 from metadata_items \
+    let out = sql("select 1 from metadata_items \
          join media_items on media_items.metadata_item_id=grandchildren.id \
          join metadata_items as grandchildren on grandchildren.parent_id=children.id \
-         join metadata_items as children on children.parent_id=metadata_items.id",
-    );
+         join metadata_items as children on children.parent_id=metadata_items.id");
     assert_eq!(
         out,
         "SELECT 1 FROM metadata_items \
@@ -719,5 +783,255 @@ fn a_text_column_in_a_json_each_list_keeps_the_elements_text() {
          AND tg.\"tag_type\" = $2)) \
          AND \"metadata_item_id\" IN (SELECT value::BIGINT FROM json_array_elements_text($3::JSON) AS json_each \
          WHERE value ~ '^\\s*[-+]?[0-9]{1,18}\\s*$'))"
+    );
+}
+
+// SQLite answers one row a group whatever is selected, from the row of the
+// max() when there is one. The columns were added to the GROUP BY instead,
+// and On Deck got a row for every episode of a show ever watched.
+#[test]
+fn a_column_the_grouping_does_not_settle_comes_from_one_row_of_the_group() {
+    let out = sql(
+        "select grandparents.id, v.`index`, max(viewed_at) from metadata_item_views as v \
+         join metadata_items as grandparents on grandparents.guid = v.grandparent_guid \
+         where v.account_id = ? group by grandparents.id order by viewed_at desc limit 5",
+    );
+    assert_eq!(
+        out,
+        "SELECT picked.c1 AS id, picked.c2 AS \"index\", picked.c3 AS max FROM (\
+         SELECT DISTINCT ON (grandparents.id) grandparents.id AS c1, v.\"index\" AS c2, \
+         max(viewed_at) OVER (PARTITION BY grandparents.id) AS c3, viewed_at AS o1 \
+         FROM metadata_item_views AS v \
+         JOIN metadata_items AS grandparents ON grandparents.guid = v.grandparent_guid \
+         WHERE v.account_id = $1 \
+         ORDER BY grandparents.id, viewed_at DESC NULLS LAST, v.id, grandparents.id) AS picked \
+         ORDER BY picked.o1 DESC NULLS LAST LIMIT 5"
+    );
+    // DISTINCT over a selected grouping adds nothing to it.
+    let out = sql("select distinct c.id, title from c group by title order by title");
+    assert!(out.contains("DISTINCT ON (title) c.id AS c1"), "{out}");
+}
+
+// Shapes the one-row form has to leave valid, or leave alone.
+#[test]
+fn the_one_row_form_keeps_a_statement_valid() {
+    // max() of two arguments is SQLite's scalar function: no window, and not
+    // the extreme that says which row stands for the group.
+    let out = sql("select v.id, max(v.a, v.b), g.title, max(v.at) from metadata_item_views v join g on g.i = v.i group by v.id");
+    assert!(out.contains("GREATEST(v.a, v.b) AS c2"), "{out}");
+    assert!(
+        out.contains("ORDER BY v.id, max(v.at) DESC")
+            || out.contains("ORDER BY v.id, v.at DESC NULLS LAST"),
+        "{out}"
+    );
+    // A subquery and a WITH name are not known to have an id.
+    let out = sql("select m.guid, m.title from metadata_items m join (select metadata_item_id from media_items) d on d.metadata_item_id = m.id group by m.guid");
+    assert!(
+        out.contains("ORDER BY m.guid NULLS FIRST, m.id) AS picked"),
+        "{out}"
+    );
+    assert!(!out.contains("d.id"), "{out}");
+    let out = sql("with w as (select guid from tags) select m.guid, m.title from metadata_items m join w on w.guid = m.guid group by m.guid");
+    assert!(!out.contains("w.id"), "{out}");
+    // A select alias the WHERE reads.
+    let out = sql("select t.id, j.x as foo from tags t join taggings j on j.tag_id = t.id where foo > 0 group by t.id");
+    assert!(out.contains("WHERE j.x > 0"), "{out}");
+    // DISTINCT over the rows of groups adds nothing, and no column either.
+    let out = sql("select distinct t.id, j.x, max(j.v) from tags t join taggings j on j.tag_id = t.id group by t.id order by j.y");
+    assert!(
+        out.starts_with("SELECT picked.c1 AS id, picked.c2 AS x, picked.c3 AS max FROM ("),
+        "{out}"
+    );
+    // The sort's column comes from the row of the extreme too, though what is
+    // selected is settled; with no extreme, or on its own column, it does not.
+    let grouped = "from metadata_item_views v join metadata_items m on m.guid = v.guid group by m.id order by";
+    let out = sql(&format!(
+        "select m.id, max(v.viewed_at) {grouped} v.parent_index limit 5"
+    ));
+    assert!(out.contains("v.parent_index AS o1"), "{out}");
+    for q in [
+        format!("select m.id, count(*) {grouped} v.parent_index"),
+        format!("select m.id, max(v.viewed_at) {grouped} v.viewed_at desc"),
+        format!("select m.id, max(v.viewed_at) as at {grouped} at desc"),
+    ] {
+        assert!(!sql(&q).contains("DISTINCT ON"), "{}", sql(&q));
+    }
+    // A settled column sorts by itself, whatever aggregate has its name.
+    let out = sql("select m.id, count(i.id) from metadata_items m join media_items i on i.metadata_item_id = m.id group by m.id order by m.id desc");
+    assert!(out.ends_with("ORDER BY m.id DESC"), "{out}");
+    // A key or a sort that is rewritten later keeps the GROUP BY form.
+    for q in [
+        "select a, b from t group by a order by rowid",
+        "select id, b from t group by case when a = 1 then 2 else 3 end",
+    ] {
+        let out = sql(q);
+        assert!(
+            out.contains("GROUP BY") && !out.contains("DISTINCT ON"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn the_tables_with_an_id_are_the_schemas() {
+    let schema = include_str!("../../../schema/plex_schema.sql");
+    let mut have: Vec<&str> = schema
+        .split("CREATE TABLE ")
+        .skip(1)
+        .filter_map(|t| {
+            let (name, rest) = t.split_once('(')?;
+            let body = rest.split_once("\n);")?.0;
+            body.lines()
+                .any(|l| {
+                    l.trim_start().trim_start_matches('"').starts_with("id")
+                        && matches!(
+                            l.trim_start().trim_start_matches('"').as_bytes().get(2),
+                            Some(b' ' | b'"')
+                        )
+                })
+                .then(|| {
+                    name.trim()
+                        .trim_start_matches("IF NOT EXISTS ")
+                        .trim_start_matches("plex.")
+                        .trim_matches('"')
+                })
+        })
+        .collect();
+    have.sort_unstable();
+    assert_eq!(plex_pg_core::groupby::TABLES_WITH_AN_ID, have);
+}
+
+// What the grouping settles is answered as it was: nothing is split.
+#[test]
+fn a_settled_selection_keeps_its_group_by() {
+    for q in [
+        "select tags.id, tags.tag, count(*) from tags group by tags.id",
+        "select upper(title) as c, count(distinct id) from t group by c",
+        "select a, count(*) from t group by a having count(*) > 1",
+    ] {
+        let out = sql(q);
+        assert!(
+            out.contains("GROUP BY") && !out.contains("DISTINCT ON"),
+            "{out}"
+        );
+    }
+}
+
+// An alias with a capital keeps it: Plex's On Deck joins a table as
+// `grandparentsSettings`, and the same name in lower case is no table.
+#[test]
+fn a_joined_alias_with_a_capital_is_named_as_it_is_written() {
+    for q in [
+        "select g.id, gS.extra_data from metadata_items g join metadata_item_settings as gS on gS.guid = g.guid group by g.id",
+        "select g.id, gS.* from g join s as gS on gS.guid = g.guid group by g.id",
+        "select * from g join s as gS on gS.guid = g.guid group by g.id",
+    ] {
+        let out = sql(q);
+        assert!(out.contains("\"gS\".id"), "{out}");
+        assert!(!out.contains("gs."), "{out}");
+    }
+}
+
+// Text is data: whatever a title holds, PostgreSQL gets the same characters.
+// Three faults changed it. "release ", "savepoint " or "rollback to " in any
+// literal made the whole statement a savepoint; "indexed by x" was cut out
+// after an apostrophe; and an apostrophe beside another, or after a
+// backslash, was printed as one, so the text lost it or ended early.
+#[test]
+fn text_reaches_postgres_as_it_was_written() {
+    for text in [
+        "Press release me",
+        "The savepoint x",
+        "rollback to y",
+        "It''s indexed by i, not indexed",
+        "It''s a glob b",
+        "a''''b",
+        "''''",
+        "''''''",
+        r"a\''b",
+        r"\'' and b = ",
+        r"C:\",
+    ] {
+        for form in [
+            "select id from metadata_items where title = '{}' and year = 1",
+            "select id, '{}' as x from metadata_items",
+            "insert into metadata_items (title, year) values ('{}', ?)",
+            "insert or replace into preferences (name, value) values ('{}', 1)",
+            "update metadata_items set title = '{}' where id = ?",
+            "delete from tags where tag = '{}'",
+        ] {
+            let q = form.replace("{}", text);
+            let out = sql(&q);
+            assert!(out.contains(&format!("'{text}'")), "{q}\n{out}");
+        }
+    }
+}
+
+// The two lists the INSERT rules go by are the schema's: a table with no
+// unique key takes a REPLACE as an INSERT, and one with no id returns none.
+#[test]
+fn an_insert_asks_only_for_what_the_table_has() {
+    use plex_pg_core::upsert::{TABLES_WITHOUT_AN_ID, TABLES_WITHOUT_A_KEY};
+    let schema = include_str!("../../../schema/plex_schema.sql");
+    // The shim's own and the search and place indexes', which Plex writes
+    // through nothing the shim translates.
+    let not_plexs = |t: &str| {
+        t.starts_with("locations_") || ["spellfix_vocab", "maintenance_control"].contains(&t)
+    };
+    let (mut no_id, mut no_key) = (vec![], vec![]);
+    for def in schema.split("\nCREATE TABLE plex.").skip(1) {
+        let Some((name, rest)) = def.split_once('(') else {
+            continue;
+        };
+        let name = name.trim();
+        let body = rest.split("\n);").next().unwrap();
+        if not_plexs(name) {
+            continue;
+        }
+        if !body
+            .lines()
+            .any(|l| l.trim_start().replace('"', "").starts_with("id "))
+        {
+            no_id.push(name);
+        }
+        let keyed = body.contains("PRIMARY KEY")
+            || body.contains("UNIQUE")
+            || schema.split(';').any(|s| {
+                (s.contains(&format!("ALTER TABLE ONLY plex.{name}\n"))
+                    && (s.contains("PRIMARY KEY") || s.contains("UNIQUE (")))
+                    || (s.contains("CREATE UNIQUE INDEX")
+                        && s.contains(&format!(" ON plex.{name} ")))
+            });
+        if !keyed {
+            no_key.push(name);
+        }
+    }
+    no_id.sort_unstable();
+    no_key.sort_unstable();
+    assert_eq!(TABLES_WITHOUT_AN_ID, no_id);
+    assert_eq!(TABLES_WITHOUT_A_KEY, no_key);
+    for q in [
+        "insert or replace into metadata_subscription_desired_items (sub_id, remote_id) values (?, ?)",
+        "replace into metadata_subscription_desired_items (sub_id, remote_id) values (?, ?)",
+    ] {
+        assert_eq!(
+            sql(q),
+            "INSERT INTO metadata_subscription_desired_items (sub_id, remote_id) VALUES ($1, $2)"
+        );
+    }
+}
+
+// A REPLACE with no key among its columns meets no row, and one whose columns
+// are all the key's has none to set: neither leaves a clause half written.
+#[test]
+fn a_replace_is_a_whole_statement_whatever_it_names() {
+    assert_eq!(
+        sql("insert or replace into view_settings (account_id, client_type) values (?, ?)"),
+        "INSERT INTO view_settings (account_id, client_type) VALUES ($1, $2)"
+    );
+    let out = sql("insert or replace into location_places (location_id, guid) values (?, ?)");
+    assert!(
+        out.contains("DO UPDATE SET location_id = excluded.location_id"),
+        "{out}"
     );
 }

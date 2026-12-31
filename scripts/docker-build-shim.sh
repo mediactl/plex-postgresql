@@ -131,8 +131,19 @@ static volatile pid_t child_pid = 0;
 static volatile int got_sigterm = 0;
 void fwd(int s){
   if(s==SIGTERM||s==SIGINT) got_sigterm=1;
-  /* Forward to all processes in our process group */
+  /* Forward to all processes in our process group. The group includes
+   * this process, and its own copy is held pending while this handler
+   * runs (the signal is blocked in its own handler). Left there it was
+   * delivered as soon as the handler returned, forwarded again, and so
+   * on without end: the server was interrupted tens of thousands of
+   * times a second, never finished shutting down, and was killed when
+   * the container's grace ran out. Setting the signal to be ignored
+   * discards the pending copy (ignoring it before the forward does not:
+   * Linux keeps a blocked signal pending even when it is ignored); the
+   * handler is then put back. */
   kill(0,s);
+  signal(s,SIG_IGN);
+  signal(s,fwd);
 }
 int main(int c,char**v){
   if(c<2){fprintf(stderr,"usage: subreaper cmd [args...]\n");return 1;}

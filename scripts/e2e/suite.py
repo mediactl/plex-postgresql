@@ -633,8 +633,7 @@ def browse_sorts(ctx):
        [al for _, al, _, _ in sorted(fixtures.ALBUMS, key=lambda a: -a[2])], "albums by year")
 
 
-@check("browse", "numeric-sort", gap="a title sort reads digits one by one, so \"Zz 10\" comes before \"Zz 2\": Plex's icu_root collation "
-       "compares a run of digits as a number, and the schema's plex.icu_root is ICU's root locale without that (und, not und-u-kn)")
+@check("browse", "numeric-sort")
 def browse_numeric_sort(ctx):
     """Titles that differ in a number sort by the number."""
     k = ctx.key(MOVIES)
@@ -760,8 +759,7 @@ def browse_music(ctx):
     eq(len(ctx.plex.items(b + "type=10&sort=titleSort")), TRACKS, "tracks by title")
 
 
-@check("browse", "grouped-tracks", gap="a listing grouped by title lists every track: the rewriter adds metadata_items.id to "
-       "Plex's GROUP BY lower(title) to make the statement valid, which groups nothing (groupby.rs)")
+@check("browse", "grouped-tracks")
 def browse_grouped_tracks(ctx):
     """Tracks grouped by title list one row a title: the two tracks named
     alike, on two albums of one artist, are one entry."""
@@ -843,8 +841,7 @@ def state_rating(ctx):
     eq(titles(ctx.plex.items("/library/sections/%s/all?type=1&userRating>>=5" % ctx.key(MOVIES))), ["The Zebra Crossing"], "rated above 5")
 
 
-@check("state", "null-order", gap="a descending sort lists the items with no value first: SQLite sorts NULL below every value, "
-       "PostgreSQL above, and the translator states the order of NULLs only in a GROUP BY statement")
+@check("state", "null-order")
 def state_null_order(ctx):
     """Sorted by rating or by when it was last watched, descending, the
     items that have a value come first and the ones with none after them."""
@@ -864,15 +861,18 @@ def state_history(ctx):
     eq(stamps, sorted(stamps, reverse=True), "history order")
 
 
-@check("state", "next-episode", gap="On Deck never lists a show's next episode: max(viewed_at) is read back as a date (fixed on the unmerged branch upstream-compare-2026-11-26, 0997674)")
+@check("state", "next-episode")
 def state_next_episode(ctx):
-    """After an episode is watched its show's next episode is on deck."""
+    """After episodes are watched their show's next one is on deck: one
+    entry for the show, however many of its episodes were watched."""
     show = next(s for s in ctx.plex.items("/library/sections/%s/all?type=2" % ctx.key(TV)) if s["title"] == "Rig Show One")
     leaves = ctx.plex.items("/library/metadata/%s/allLeaves" % show["ratingKey"])
     unwatch(ctx, show["ratingKey"])
-    ctx.plex.ok("GET", "/:/scrobble?" + q(key=leaves[0]["ratingKey"], identifier=LIB))
-    deck = [(m.get("grandparentTitle"), m.get("parentIndex"), m.get("index")) for m in ctx.plex.items("/library/onDeck")]
-    expect(("Rig Show One", 1, 2) in deck, "S01E02 is not on deck: %s" % deck)
+    for n in (0, 1):
+        ctx.plex.ok("GET", "/:/scrobble?" + q(key=leaves[n]["ratingKey"], identifier=LIB))
+        time.sleep(1.1)  # viewed_at is in seconds, and the later view is what the next episode follows
+        deck = [(m.get("parentIndex"), m.get("index")) for m in ctx.plex.items("/library/onDeck") if m.get("grandparentTitle") == "Rig Show One"]
+        eq(deck, [(1, n + 2)], "the show on deck after %d watched" % (n + 1))
 
 
 @check("state", "streams", ref=".31")
@@ -894,16 +894,23 @@ def state_streams(ctx):
     eq([s["id"] for s in streams("Gamma Ray")[1] if s["streamType"] == 3 and s.get("selected")], [], "no subtitle selected")
 
 
-@check("state", "auto-select", gap="a fresh server's first account has automatic audio and subtitle selection on: schema/seed_data.sql seeds "
-       "accounts.auto_select_audio and auto_select_subtitle as 1 where Plex's own first start stores 't', which it reads as off; with the "
-       "container's locale for a language (\"C.\") every audio track is foreign, so a subtitle is picked for every film that has one")
+def selection(ctx):
+    """The first account's automatic audio selection and its subtitle mode."""
+    acct = next(a for a in ctx.plex.get("/accounts").get("Account", []) if a["id"] == 1)
+    return [acct.get("autoSelectAudio") in (True, 1, "1"), int(acct.get("subtitleMode", 0))]
+
+
+@check("state", "auto-select")
 def state_auto_select(ctx):
     """A fresh server picks no track by itself: its first account's automatic
     audio and subtitle selection is off until someone turns it on, and a film
-    nobody chose a subtitle for is shown with none."""
-    acct = next(a for a in ctx.plex.get("/accounts").get("Account", []) if a["id"] == 1)
-    eq((acct.get("autoSelectAudio") in (True, 1, "1"), int(acct.get("subtitleMode", 0))), (False, 0),
-       "the first account's automatic audio selection and its subtitle mode")
+    nobody chose a subtitle for is shown with none. After an upgrade the
+    account has what the old server left it, on or off."""
+    if ctx.before is not None:
+        eq(selection(ctx), ctx.before["selection"], "the first account's automatic audio selection and its subtitle mode, as the old server left them")
+        if ctx.before["selection"] != [False, 0]:
+            return
+    eq(selection(ctx), [False, 0], "the first account's automatic audio selection and its subtitle mode")
     m = item(ctx, ctx.movie("Alpha Dawn")["ratingKey"])
     eq([s.get("displayTitle") for s in m["Media"][0]["Part"][0].get("Stream", []) if s["streamType"] == 3 and s.get("selected")], [],
        "the subtitle picked for a film nobody chose one for")
@@ -1528,7 +1535,7 @@ def livetv_staged(ctx):
 def snapshot(ctx):
     """What the server holds that a restart or an upgrade has to keep, in a
     form that compares and goes through JSON."""
-    snap = {"machine": ctx.machine()}
+    snap = {"machine": ctx.machine(), "selection": selection(ctx)}
     secs = ctx.sections()
     snap["sections"] = {t: [x["type"], x["agent"], x["scanner"], x["language"]] for t, x in sorted(secs.items())}
     if all(name in secs for name in (MOVIES, TV, MUSIC)):
@@ -1752,9 +1759,7 @@ def resilience_restart(ctx):
         eq(rig.pg_scalar("select count(*) from pg_namespace where nspname = '%s'" % guide_schema(ctx)), "1", "the guide's schema")
 
 
-@check("resilience", "clean-stop", gap="the server does not exit when its container is stopped, and is killed when its grace runs out: "
-       "the subreaper it runs under forwards SIGTERM to its own process group, itself included, so the signal never stops arriving "
-       "(scripts/docker-build-shim.sh, `kill(0,s)` in the handler); a SIGTERM sent to the server alone ends it in a second")
+@check("resilience", "clean-stop")
 def resilience_clean_stop(ctx):
     """The server exits when it is asked to: its container stops well
     inside the grace it is given, and the server says it shut its database
@@ -1842,10 +1847,7 @@ def resilience_postgres_restart(ctx):
     expect(abs(rig.pms_started() - started) < 10, "the server process was started again")
 
 
-@check("resilience", "reconnect", needs=("pg",),
-       gap="the first request on each pooled connection after PostgreSQL has come back is answered 500: the shim finds the session gone "
-           "while it steps the statement (CONNECTION_BAD in STEP READ), reports that and opens another connection for the next request, "
-           "where a read outside a transaction could be run again on the new one. cluster-plex's probe restarts a Plex that answers 500")
+@check("resilience", "reconnect", needs=("pg",))
 def resilience_reconnect(ctx):
     """PostgreSQL restarted and answering again: no request after that is
     refused. Counted by resilience.postgres-restart, on its first requests

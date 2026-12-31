@@ -83,12 +83,16 @@ fn a_limit_on_a_table_that_does_not_recurse_stays() {
 
 #[test]
 fn a_limit_with_an_order_or_an_offset_is_left_for_postgresql_to_refuse() {
-    for tail in ["ORDER BY 1 LIMIT 5", "LIMIT 5 OFFSET 2"] {
+    // (the order's NULLS FIRST is SQLite's place for them, stated: query.rs)
+    for (tail, sent) in [
+        ("ORDER BY 1 LIMIT 5", "ORDER BY 1 NULLS FIRST LIMIT 5"),
+        ("LIMIT 5 OFFSET 2", "LIMIT 5 OFFSET 2"),
+    ] {
         let out = sql(&format!(
             "WITH RECURSIVE under(n) AS (SELECT 1 UNION SELECT id FROM metadata_items, under WHERE metadata_items.parent_id = under.n {tail}) SELECT n FROM under"
         ));
         assert!(!out.contains("under_unbounded"), "{out}");
-        assert!(out.contains(tail), "{out}");
+        assert!(out.contains(sent), "{out}");
     }
 }
 

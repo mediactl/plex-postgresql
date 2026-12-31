@@ -1,13 +1,40 @@
 /// Module: emit
 ///
 /// Serialise a `Statement` back to SQL using the standard `Display` impl.
-/// This relies on sqlparser's built-in `to_string()` / `Display` for Statement.
-/// All quote-style and AST fixes are done by the earlier transform modules,
-/// so a plain `to_string()` is sufficient to emit correct PostgreSQL SQL.
-use sqlparser::ast::Statement;
+/// All quote-style and AST fixes are done by the earlier transform modules;
+/// what is left here is the apostrophe inside a text value, which `Display`
+/// does not print faithfully.
+use sqlparser::ast::{Statement, Value, VisitMut, VisitorMut};
+use std::ops::ControlFlow;
 
-/// Convert an AST `Statement` back to a SQL string.
-pub fn emit(stmt: &Statement) -> String {
+/// Writes each apostrophe of a text value as two.
+///
+/// The parser unescapes a value (`'it''s'` is held as `it's`), but sqlparser's
+/// `Display` cannot tell an unescaped value from an escaped one: it takes two
+/// apostrophes in a row, and one after a backslash, for already escaped. So
+/// `'a''''b'` came out one apostrophe short, and `'a\''b'` came out as
+/// `'a\'b'`, which ends the literal at the backslash and leaves the rest of the
+/// text to be read as SQL. Doubled beforehand, every apostrophe is one of a
+/// pair, and `Display` passes a pair through as it is.
+struct EscapeApostrophes;
+
+impl VisitorMut for EscapeApostrophes {
+    type Break = ();
+
+    fn pre_visit_value(&mut self, value: &mut Value) -> ControlFlow<()> {
+        if let Value::SingleQuotedString(s) = value {
+            if s.contains('\'') {
+                *s = s.replace('\'', "''");
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Convert an AST `Statement` back to a SQL string. The statement's text
+/// values are left escaped: it is printed once, as the last step.
+pub fn emit(stmt: &mut Statement) -> String {
+    let _ = stmt.visit(&mut EscapeApostrophes);
     stmt.to_string()
 }
 

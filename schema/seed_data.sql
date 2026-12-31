@@ -2,7 +2,13 @@
 
 -- accounts
 INSERT INTO plex.accounts (id, name, created_at, updated_at, default_audio_language, default_subtitle_language, auto_select_subtitle, auto_select_audio)
-VALUES (1, 'Administrator', 1289520473, 1782210228, '', '', 1, 1);
+-- auto_select_subtitle and auto_select_audio are off. A stock server's
+-- first start leaves them at the column's default, the text 't'
+-- (scripts/schema-diff/schemas/*/rows.sql), which Plex reads as a number
+-- and so as off; the columns are integers here, where off is 0. Seeded as 1
+-- they read as on, and with the container's locale for a language every
+-- audio track is foreign: a subtitle was picked for every film that had one.
+VALUES (1, 'Administrator', 1289520473, 1782210228, '', '', 0, 0);
 
 -- activities
 INSERT INTO plex.activities (id, parent_id, type, title, subtitle, scheduled_at, started_at, finished_at, cancelled)

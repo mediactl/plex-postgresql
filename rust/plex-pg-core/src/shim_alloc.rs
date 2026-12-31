@@ -843,10 +843,12 @@ mod tests {
 
     #[test]
     fn peak_tracks_maximum() {
-        let _guard = stats_lock().lock().unwrap();
-        // Verify peak never decreases: record the current peak, do a large
-        // allocation, then confirm peak is at least as large as before.
-        // We do NOT call reset() here to avoid disrupting parallel tests.
+        // From zero, under the lock every counter test holds: the peak is the
+        // live count's, and the test before may have left that count below
+        // zero (bytes_live_is_signed_i64 leaves -100), when the peak after
+        // this allocation was 998,901 and the assertion below failed, about
+        // one run in fifteen, taking every test after it with the lock.
+        let _guard = reset();
         let before = G_PEAK_LIVE.load(Ordering::Relaxed);
         // Allocate a distinctively large amount so peak is forced up.
         rust_shim_alloc_record_alloc(999_001);

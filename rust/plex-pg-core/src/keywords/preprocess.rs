@@ -675,6 +675,9 @@ fn strip_create_table_tail_options(stmt: &str) -> String {
 /// - `END` / `END TRANSACTION` -> `COMMIT`
 /// - `ROLLBACK TRANSACTION TO x` / `ROLLBACK TO x` -> `ROLLBACK TO SAVEPOINT x`
 /// - `RELEASE x` -> `RELEASE SAVEPOINT x`
+///
+/// Each only where the statement begins with it. Looked for anywhere, the
+/// "release " in `title = 'Release me now'` made a savepoint of the SELECT.
 fn rewrite_transaction_control_statements(sql: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for stmt in split_sql_statements(sql) {
@@ -696,19 +699,19 @@ fn rewrite_transaction_control_statements(sql: &str) -> String {
             || lower.starts_with("commit transaction")
         {
             "COMMIT".to_string()
-        } else if let Some((_, rest)) = lower.split_once("rollback transaction to savepoint ") {
+        } else if let Some(rest) = lower.strip_prefix("rollback transaction to savepoint ") {
             format!("ROLLBACK TO SAVEPOINT {}", t[t.len() - rest.len()..].trim())
-        } else if let Some((_, rest)) = lower.split_once("rollback transaction to ") {
+        } else if let Some(rest) = lower.strip_prefix("rollback transaction to ") {
             format!("ROLLBACK TO SAVEPOINT {}", t[t.len() - rest.len()..].trim())
-        } else if let Some((_, rest)) = lower.split_once("rollback to savepoint ") {
+        } else if let Some(rest) = lower.strip_prefix("rollback to savepoint ") {
             format!("ROLLBACK TO SAVEPOINT {}", t[t.len() - rest.len()..].trim())
-        } else if let Some((_, rest)) = lower.split_once("rollback to ") {
+        } else if let Some(rest) = lower.strip_prefix("rollback to ") {
             format!("ROLLBACK TO SAVEPOINT {}", t[t.len() - rest.len()..].trim())
-        } else if let Some((_, rest)) = lower.split_once("release savepoint ") {
+        } else if let Some(rest) = lower.strip_prefix("release savepoint ") {
             format!("RELEASE SAVEPOINT {}", t[t.len() - rest.len()..].trim())
-        } else if let Some((_, rest)) = lower.split_once("release ") {
+        } else if let Some(rest) = lower.strip_prefix("release ") {
             format!("RELEASE SAVEPOINT {}", t[t.len() - rest.len()..].trim())
-        } else if let Some((_, rest)) = lower.split_once("savepoint ") {
+        } else if let Some(rest) = lower.strip_prefix("savepoint ") {
             format!("SAVEPOINT {}", t[t.len() - rest.len()..].trim())
         } else {
             t.to_string()
@@ -2591,6 +2594,7 @@ fn rewrite_glob(sql: &str) -> String {
                     if i < bytes.len() && bytes[i] == b'\'' {
                         result.push('\'');
                         i += 1;
+                        continue;
                     }
                     break;
                 }
@@ -2653,6 +2657,7 @@ fn rewrite_indexed_by(sql: &str) -> String {
                     if i < bytes.len() && bytes[i] == b'\'' {
                         result.push('\'');
                         i += 1;
+                        continue;
                     }
                     break;
                 }

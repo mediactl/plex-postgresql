@@ -52,34 +52,15 @@ pub extern "C" fn rust_step_cached_write_build_exec_sql(
         }
 
         let orig_bytes = cstr_bytes(orig_sql);
-        let translated_bytes = cstr_bytes(translated_sql);
-
-        if !orig_bytes.is_empty()
-            && starts_with_icase_bytes(orig_bytes, b"INSERT")
-            && contains_icase_bytes(translated_bytes, b"schema_migrations")
-            && !contains_icase_bytes(translated_bytes, b"ON CONFLICT")
-        {
+        if starts_with_icase_bytes(orig_bytes, b"INSERT") {
             let base = cstr_to_string_or(translated_sql, "");
-            let sql = format!("{base} ON CONFLICT DO NOTHING");
-            let ptr = malloc_cstring(&sql);
-            if !exec_sql_out.is_null() {
-                *exec_sql_out = ptr;
+            if let Some(suffix) = crate::upsert::insert_suffix(&base) {
+                let ptr = malloc_cstring(&format!("{base} {suffix}"));
+                if !exec_sql_out.is_null() {
+                    *exec_sql_out = ptr;
+                }
+                return ptr;
             }
-            return ptr;
-        }
-
-        if !orig_bytes.is_empty()
-            && starts_with_icase_bytes(orig_bytes, b"INSERT")
-            && !contains_bytes(translated_bytes, b"RETURNING")
-            && !contains_icase_bytes(translated_bytes, b"schema_migrations")
-        {
-            let base = cstr_to_string_or(translated_sql, "");
-            let sql = format!("{base} RETURNING id");
-            let ptr = malloc_cstring(&sql);
-            if !exec_sql_out.is_null() {
-                *exec_sql_out = ptr;
-            }
-            return ptr;
         }
 
         std::ptr::null_mut()

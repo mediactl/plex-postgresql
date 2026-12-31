@@ -53,7 +53,9 @@ CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA plex;
 -- `icu_root` collation. plex.nocase is ICU root at strength 2 (case folds,
 -- accents still count) and non-deterministic, so `=`, IN, GROUP BY, DISTINCT
 -- and btree lookups on those columns are case-insensitive as under SQLite.
--- plex.icu_root is ICU root at default strength, for ORDER BY ... COLLATE.
+-- plex.icu_root is ICU root at default strength, for ORDER BY ... COLLATE,
+-- with a run of digits read as a number (kn), as Plex's own icu_root does:
+-- "Part 2" comes before "Part 10".
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace
@@ -67,7 +69,7 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace
                    WHERE n.nspname = 'plex' AND c.collname = 'icu_root') THEN
         BEGIN
-            CREATE COLLATION plex.icu_root (provider = icu, locale = 'und');
+            CREATE COLLATION plex.icu_root (provider = icu, locale = 'und-u-kn');
         EXCEPTION WHEN OTHERS THEN
             RAISE NOTICE 'plex.icu_root not created (%: %)', SQLSTATE, SQLERRM;
         END;
@@ -741,8 +743,8 @@ CREATE TABLE plex.accounts (
     updated_at bigint,
     default_audio_language text,
     default_subtitle_language text,
-    auto_select_subtitle integer DEFAULT 1,
-    auto_select_audio integer DEFAULT 1
+    auto_select_subtitle integer DEFAULT 0,
+    auto_select_audio integer DEFAULT 0
 );
 
 

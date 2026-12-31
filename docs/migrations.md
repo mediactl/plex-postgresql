@@ -59,6 +59,43 @@ resolved.
 
 ## Migrations
 
+### 2026-12-31-icu-root-numeric.sql
+
+`plex.icu_root`, the collation title sorts use, reads a run of digits as a
+number (`und-u-kn`, was `und`), as Plex's own does: "Part 2" before "Part
+10". Stop every Plex on the database first: a session holding a prepared
+title sort keeps the old collation in its plan and may fail until it
+reconnects. No table or index is touched. No order against the shim.
+
+Verification, after applying:
+
+```sql
+-- t
+SELECT 'Zz 2' COLLATE plex.icu_root < 'Zz 10';
+```
+
+### 2026-12-31-accounts-auto-select-default.sql
+
+`accounts.auto_select_subtitle` and `accounts.auto_select_audio` default to
+0, as a fresh `plex_schema.sql` now declares them; the default was 1.
+Plex's own schema declares both `boolean DEFAULT "t"` and reads them as
+numbers, so on a stock server an account made without the columns has
+automatic selection off; here such an account had it on, and with no
+language set for it a subtitle was picked for every film that has one.
+
+Only the defaults change. No row is touched: an account that exists keeps
+what it holds. Plex may be running (`ALTER COLUMN ... SET DEFAULT` changes
+the catalog only). No order against the shim.
+
+Verification, after applying:
+
+```sql
+-- two rows, each with column_default 0
+SELECT column_name, column_default FROM information_schema.columns
+ WHERE table_schema = 'plex' AND table_name = 'accounts'
+   AND column_name LIKE 'auto_select%';
+```
+
 ### 2026-11-27-stock-unique-indexes.sql
 
 The last three of Plex's eleven UNIQUE indexes (`schema/sqlite_schema.sql`

@@ -54,7 +54,7 @@ pub(super) unsafe fn call_sqlite3_sql(p_stmt: *mut sqlite3_stmt) -> *const c_cha
     }
 }
 
-pub(super) unsafe fn call_sqlite3_db_handle(p_stmt: *mut sqlite3_stmt) -> *mut sqlite3 {
+pub(crate) unsafe fn call_sqlite3_db_handle(p_stmt: *mut sqlite3_stmt) -> *mut sqlite3 {
     match orig_sqlite3_db_handle {
         Some(f) => f(p_stmt),
         None => sqlite3_db_handle(p_stmt),

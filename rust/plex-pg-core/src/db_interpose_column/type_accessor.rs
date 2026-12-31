@@ -505,6 +505,11 @@ mod tests {
     // std::out_of_range. OID 25 is text, 23 is int4.
     #[test]
     fn a_null_column_reads_as_null_whatever_its_postgres_type_is() {
+        // The switch the next test sets is the process's: without the lock
+        // this one read TEXT for a NULL while the other held it on.
+        let _guard = crate::test_utils::env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for oid in [25u32, 23, 20, 16, 1114, 701, 17] {
             assert_eq!(
                 null_column_type(oid),
@@ -516,6 +521,9 @@ mod tests {
 
     #[test]
     fn the_old_answer_is_still_reachable_for_comparison() {
+        let _guard = crate::test_utils::env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::env::set_var("PLEX_PG_NULL_COLUMN_TYPE_FROM_OID", "1");
         assert_eq!(null_column_type(25), SQLITE_TEXT);
         assert_eq!(null_column_type(23), SQLITE_INTEGER);

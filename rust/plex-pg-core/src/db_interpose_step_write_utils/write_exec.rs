@@ -298,7 +298,13 @@ pub extern "C" fn rust_step_write_execute_and_finalize(
 /// the row: given SQLITE_DONE and no row it threw, rolled the migration
 /// back and the server never set up (2026-10-22).
 pub(crate) fn plex_reads_returning_rows(orig_sql: &[u8], status: c_int, ntuples: c_int) -> bool {
-    status == PGRES_TUPLES_OK && ntuples > 0 && contains_icase_bytes(orig_sql, b"RETURNING")
+    status == PGRES_TUPLES_OK
+        && ntuples > 0
+        && contains_icase_bytes(orig_sql, b"RETURNING")
+        && crate::cte::names_outside_text(
+            &String::from_utf8_lossy(orig_sql).to_lowercase(),
+            "returning",
+        )
 }
 
 #[cfg(test)]

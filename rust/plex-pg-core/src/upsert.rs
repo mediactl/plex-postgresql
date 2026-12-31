@@ -50,7 +50,17 @@ fn transform_insert(insert: &mut Insert) {
     let is_replace = matches!(insert.or, Some(SqliteOnConflict::Replace)) || insert.replace_into;
     let is_ignore = matches!(insert.or, Some(SqliteOnConflict::Ignore));
 
-    if is_replace {
+    // A REPLACE that names no key of its table cannot meet a row to replace.
+    let names_no_key = TABLES_WITHOUT_A_KEY.contains(&table_name.as_str())
+        || (conflict_target.is_none()
+            && !insert
+                .columns
+                .iter()
+                .any(|c| c.value.eq_ignore_ascii_case("id")));
+    if is_replace && names_no_key {
+        insert.or = None;
+        insert.replace_into = false;
+    } else if is_replace {
         // Fallback for unknown tables: if insert list contains id, use ON CONFLICT(id).
         if conflict_target.is_none()
             && insert
@@ -84,13 +94,57 @@ fn transform_insert(insert: &mut Insert) {
             )))]);
         }
     } else if is_ignore {
-        // INSERT OR IGNORE → ON CONFLICT DO NOTHING
+        // INSERT OR IGNORE → ON CONFLICT DO NOTHING, with no target: SQLite
+        // passes over a row that breaks any uniqueness of the table, and a
+        // target would ignore that one key and raise 23505 for the others
+        // (upstream 301f606).
         insert.on = Some(OnInsert::OnConflict(OnConflict {
-            conflict_target,
+            conflict_target: None,
             action: OnConflictAction::DoNothing,
         }));
         insert.or = None;
     }
+}
+
+/// Plex's tables with no unique key of any kind, in SQLite as here. There is
+/// nothing for a REPLACE to replace: it is an INSERT.
+pub const TABLES_WITHOUT_A_KEY: &[&str] = &[
+    "external_metadata_items",
+    "metadata_subscription_desired_items",
+];
+
+/// Plex's tables that have no `id`, which an INSERT cannot return.
+pub const TABLES_WITHOUT_AN_ID: &[&str] = &["metadata_subscription_desired_items"];
+
+/// The table a translated INSERT writes to, in lower case and without its
+/// schema.
+pub(crate) fn insert_target(pg_sql: &str) -> Option<String> {
+    let sql = pg_sql.trim_start();
+    let head = sql.get(.."insert into ".len())?;
+    if !head.eq_ignore_ascii_case("insert into ") {
+        return None;
+    }
+    let target = sql[head.len()..].trim_start();
+    let end = target
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(target.len());
+    let name = target[..end].rsplit('.').next()?;
+    Some(name.trim_matches('"').to_lowercase())
+}
+
+/// What the shim ends a translated INSERT with, if anything. A migration's
+/// row may be there already; any other INSERT returns the id it made, which
+/// `last_insert_rowid` answers. A table with no id has none to return: asked
+/// for one, PostgreSQL refused the whole INSERT (`column "id" does not
+/// exist`), and what a recording rule wants was never written.
+pub(crate) fn insert_suffix(pg_sql: &str) -> Option<&'static str> {
+    let table = insert_target(pg_sql)?;
+    let lower = pg_sql.to_lowercase();
+    let has = |words| crate::cte::names_outside_text(&lower, words);
+    if table == "schema_migrations" {
+        return (!has("on conflict")).then_some("ON CONFLICT DO NOTHING");
+    }
+    (!TABLES_WITHOUT_AN_ID.contains(&table.as_str()) && !has("returning")).then_some("RETURNING id")
 }
 
 /// Known Plex table conflict target columns (for ON CONFLICT).
@@ -121,7 +175,6 @@ fn get_conflict_columns(table_name: &str) -> Option<Vec<&'static str>> {
         | "plugins"
         | "media_grabs"
         | "versioned_metadata_items"
-        | "external_metadata_items"
         | "external_metadata_sources"
         | "metadata_item_views"
         | "metadata_item_accounts"
@@ -130,7 +183,6 @@ fn get_conflict_columns(table_name: &str) -> Option<Vec<&'static str>> {
         | "media_provider_resources"
         | "media_subscriptions"
         | "metadata_relations"
-        | "metadata_subscription_desired_items"
         | "sync_schema_versions"
         | "spellfix_metadata_titles"
         | "section_locations"
@@ -196,7 +248,7 @@ fn make_do_update(
     conflict_target: Option<ConflictTarget>,
     exclude_cols: &[String],
 ) -> OnConflict {
-    let assignments: Vec<Assignment> = columns
+    let mut assignments: Vec<Assignment> = columns
         .iter()
         .filter(|col| {
             let col_lower = col.value.to_lowercase();
@@ -214,6 +266,18 @@ fn make_do_update(
             value: Expr::CompoundIdentifier(vec![Ident::new("excluded"), col.clone()]),
         })
         .collect();
+    // Every column is the key's: the row is there as it should be, and is
+    // written over itself so that RETURNING still answers it.
+    if assignments.is_empty() && !columns.is_empty() {
+        if let Some(key) = exclude_cols.first() {
+            assignments.push(Assignment {
+                target: AssignmentTarget::ColumnName(ObjectName(vec![ObjectNamePart::Identifier(
+                    Ident::new(key),
+                )])),
+                value: Expr::CompoundIdentifier(vec![Ident::new("excluded"), Ident::new(key)]),
+            });
+        }
+    }
 
     OnConflict {
         conflict_target,
@@ -233,6 +297,24 @@ mod tests {
 
     fn sql(q: &str) -> String {
         translate(q).unwrap().sql
+    }
+
+    #[test]
+    fn an_insert_is_ended_by_what_its_table_allows() {
+        use super::insert_suffix;
+        for (q, want) in [
+            ("INSERT INTO tags (tag) VALUES ($1)", Some("RETURNING id")),
+            ("INSERT INTO plex.\"tags\" (tag) VALUES ($1)", Some("RETURNING id")),
+            ("INSERT INTO tags (tag) VALUES ('The Returning')", Some("RETURNING id")),
+            ("INSERT INTO tags (tag) VALUES ('schema_migrations')", Some("RETURNING id")),
+            ("INSERT INTO tags (tag) VALUES ($1) RETURNING id", None),
+            ("INSERT INTO metadata_subscription_desired_items (sub_id, remote_id) VALUES ($1, $2)", None),
+            ("INSERT INTO schema_migrations (version) VALUES ($1)", Some("ON CONFLICT DO NOTHING")),
+            ("INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING", None),
+            ("UPDATE tags SET tag = $1", None),
+        ] {
+            assert_eq!(insert_suffix(q), want, "{q}");
+        }
     }
 
     #[test]
@@ -442,6 +524,29 @@ mod tests {
         );
         assert!(low.contains("name = excluded.name"));
         assert!(low.contains("v = excluded.v"));
+    }
+
+    #[test]
+    fn insert_or_ignore_names_no_conflict_target() {
+        // SQLite's OR IGNORE passes over a row that breaks any uniqueness the
+        // table has. A target ignores a conflict on that key alone and raises
+        // 23505 for every other: tags has (id) as its target here and other
+        // unique indexes besides.
+        for (stmt, target) in [
+            ("INSERT OR IGNORE INTO tags (id, tag) VALUES (?, ?)", "(id)"),
+            (
+                "INSERT OR IGNORE INTO preferences (name, value) VALUES (?, ?)",
+                "(name)",
+            ),
+            (
+                "INSERT OR IGNORE INTO metadata_item_settings (account_id, guid) VALUES (?, ?)",
+                "(account_id, guid)",
+            ),
+        ] {
+            let low = sql(stmt).to_lowercase();
+            assert!(low.contains("on conflict do nothing"), "{low}");
+            assert!(!low.contains("on conflict("), "{target}: {low}");
+        }
     }
 
     #[test]

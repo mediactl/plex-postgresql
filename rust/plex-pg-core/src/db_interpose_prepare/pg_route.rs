@@ -65,7 +65,9 @@ pub(super) unsafe fn should_use_dummy_shadow(
     is_write: bool,
 ) -> bool {
     should_route_via_pg(pg_conn, is_read, is_write)
-        && crate::pg_config::pg_config_should_skip_sql(z_sql) == 0
+        && crate::pg_config::prepares_as_stand_in_str(
+            crate::db_interpose_helpers::cstr_to_str_or_empty(z_sql),
+        )
 }
 
 unsafe fn translated_sql_for_pg_stmt(
@@ -148,26 +150,20 @@ unsafe fn maybe_adjust_insert_sql(pg_stmt: *mut PgStmt, bytes: &[u8], is_write: 
         return;
     }
 
-    if contains_icase_ptr(s.pg_sql, "schema_migrations")
-        && !contains_icase_ptr(s.pg_sql, "ON CONFLICT")
-    {
-        replace_stmt_sql_with_suffix(
-            s,
-            c"ON CONFLICT DO NOTHING".as_ptr(),
-            40,
+    let translated = crate::db_interpose_helpers::cstr_to_str_or_empty(s.pg_sql);
+    let (suffix, label) = match crate::upsert::insert_suffix(translated) {
+        Some("RETURNING id") if translated.contains("play_queue_generators") => (
+            c"RETURNING id",
+            Some("PREPARE play_queue_generators INSERT with RETURNING"),
+        ),
+        Some("RETURNING id") => (c"RETURNING id", None),
+        Some(_) => (
+            c"ON CONFLICT DO NOTHING",
             Some("SCHEMA_MIGRATIONS: Added ON CONFLICT DO NOTHING"),
-        );
-        return;
-    }
-
-    if !contains_icase_ptr(s.pg_sql, "RETURNING") {
-        let label = if contains_icase_ptr(s.pg_sql, "play_queue_generators") {
-            Some("PREPARE play_queue_generators INSERT with RETURNING")
-        } else {
-            None
-        };
-        replace_stmt_sql_with_suffix(s, c"RETURNING id".as_ptr(), 20, label);
-    }
+        ),
+        None => return,
+    };
+    replace_stmt_sql_with_suffix(s, suffix.as_ptr(), 40, label);
 }
 
 pub(super) unsafe fn maybe_register_pg_stmt(

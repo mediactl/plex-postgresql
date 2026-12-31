@@ -39,35 +39,48 @@ impl Pool {
     }
 }
 
+// Both slots are taken before a waiter starts. Four threads racing for them
+// said nothing when the two that hold a slot for 80 ms were scheduled last:
+// the other two took a slot, gave it back at once, and no one timed out (seen
+// failing on a loaded machine).
 #[test]
 fn pool_exhaustion_times_out_under_pressure() {
     let pool = Arc::new(Pool::new(2));
-    let timeouts = Arc::new(AtomicUsize::new(0));
+    let held: Vec<usize> = (0..2)
+        .map(|_| {
+            pool.acquire(Duration::from_millis(30))
+                .expect("a free slot")
+        })
+        .collect();
 
+    let timeouts = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
-    for tid in 0..4 {
+    for _ in 0..2 {
         let pool = pool.clone();
         let timeouts = timeouts.clone();
         handles.push(thread::spawn(move || {
-            if let Some(idx) = pool.acquire(Duration::from_millis(30)) {
-                // Hold the slot longer for the first two threads.
-                if tid < 2 {
-                    thread::sleep(Duration::from_millis(80));
+            match pool.acquire(Duration::from_millis(30)) {
+                Some(idx) => pool.release(idx),
+                None => {
+                    timeouts.fetch_add(1, Ordering::Relaxed);
                 }
-                pool.release(idx);
-            } else {
-                timeouts.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
-
     for h in handles {
         let _ = h.join();
     }
+    assert_eq!(
+        timeouts.load(Ordering::Relaxed),
+        2,
+        "every waiter times out while both slots are held"
+    );
 
-    let total_timeouts = timeouts.load(Ordering::Relaxed);
+    for idx in held {
+        pool.release(idx);
+    }
     assert!(
-        total_timeouts >= 1,
-        "expected at least one timeout under exhaustion"
+        pool.acquire(Duration::from_millis(30)).is_some(),
+        "a released slot is taken again"
     );
 }

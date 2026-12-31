@@ -13,8 +13,7 @@ use crate::byte_utils::{
     contains_bytes, contains_icase_bytes, cstr_bytes, starts_with_icase_bytes,
 };
 use crate::db_interpose_conn_utils::{
-    apply_pg_session_settings, connect_new, cstr_prefix, cstr_to_string_or, log_error, log_info,
-    PgConnConfig, PthreadMutexGuard,
+    cstr_prefix, cstr_to_string_or, log_error, PthreadMutexGuard,
 };
 use crate::env_utils;
 use crate::ffi_types::{sqlite3, sqlite3_stmt, PgConnection, PgStmt, StmtGuard, STMT_NAME_LEN};
@@ -57,5 +56,4 @@ extern "C" {
         context: *const c_char,
     );
     fn platform_print_backtrace(reason: *const c_char, skip_frames: c_int);
-    fn pg_config_get() -> *mut PgConnConfig;
 }

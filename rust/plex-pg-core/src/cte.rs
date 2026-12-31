@@ -251,6 +251,31 @@ fn comment_end(b: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+/// Whether `word` (in the case `sql` is in) stands in the statement itself, not
+/// only in a text value or a comment of it: a title may hold any words, and none
+/// of them says where the statement goes.
+pub(crate) fn names_outside_text(sql: &str, word: &str) -> bool {
+    if !sql.contains(word) {
+        return false;
+    }
+    let b = sql.as_bytes();
+    let (mut from, mut i) = (0, 0);
+    while i < b.len() {
+        match quoted_or_comment_end(b, i) {
+            // A quoted name is a name: `"sqlite_master"`.
+            Some(end) if matches!(b[i], b'"' | b'`' | b'[') => i = end,
+            Some(end) => {
+                if sql[from..i].contains(word) {
+                    return true;
+                }
+                (from, i) = (end, end);
+            }
+            None => i += 1,
+        }
+    }
+    sql[from..].contains(word)
+}
+
 /// The end of the string, quoted name or comment that starts at `i`, if one
 /// does. A quote doubled inside its own quotes is part of the text.
 fn quoted_or_comment_end(b: &[u8], i: usize) -> Option<usize> {

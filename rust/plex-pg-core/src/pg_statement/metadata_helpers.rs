@@ -43,18 +43,17 @@ pub(crate) fn oid_to_sqlite_decltype(oid: u32) -> &'static CStr {
     unsafe { CStr::from_bytes_with_nul_unchecked(bytes) }
 }
 
+/// Gives an INSERT into `metadata_item_settings` its upsert clause. The table
+/// has to be the one written to: the name may also stand in a text value, or in
+/// the SELECT another table is filled from, and the clause names its columns.
 pub(crate) fn convert_metadata_settings_upsert(sql: &str) -> Option<String> {
     let lower = sql.to_lowercase();
-    if !lower.contains("insert into") {
+    if crate::upsert::insert_target(sql)? != "metadata_item_settings" {
         return None;
     }
-    if !lower.contains("metadata_item_settings") {
-        return None;
-    }
-    if lower.contains("on conflict") {
-        return None;
-    }
-    if lower.contains("returning") {
+    if crate::cte::names_outside_text(&lower, "on conflict")
+        || crate::cte::names_outside_text(&lower, "returning")
+    {
         return None;
     }
     Some(format!("{}{}", sql, ON_CONFLICT_CLAUSE))

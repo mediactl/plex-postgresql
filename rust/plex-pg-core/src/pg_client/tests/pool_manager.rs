@@ -201,7 +201,10 @@ fn pool_manager_stream_settles_on_a_ready_slot_or_a_handles_own_connection() {
 
     pm.registry.unregister(0x100);
     assert!(!pm.stream_settles_on(handle), "a closed handle's");
-    assert!(!pm.stream_settles_on(0xBEE3 as *const c_void), "an unknown one");
+    assert!(
+        !pm.stream_settles_on(0xBEE3 as *const c_void),
+        "an unknown one"
+    );
     assert!(!pm.stream_settles_on(std::ptr::null()));
 }
 

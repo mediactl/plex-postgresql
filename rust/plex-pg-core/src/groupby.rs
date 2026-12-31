@@ -25,6 +25,11 @@ fn transform_query(q: &mut Query) {
         }
     }
 
+    // A selected column its GROUP BY does not settle: one row a group, as
+    // SQLite answers it. The derived table this makes is transformed below,
+    // with the rest of FROM.
+    pick_one_row_per_group(q);
+
     // Check if this is a SELECT (not DELETE/UPDATE/INSERT subquery)
     let is_select = matches!(q.body.as_ref(), SetExpr::Select(_));
 
@@ -96,11 +101,20 @@ fn transform_query(q: &mut Query) {
     }
 
     // Fix ORDER BY: if a bare column appears as arg of aggregate in SELECT,
-    // replace the ORDER BY expression with the aggregate call.
+    // replace the ORDER BY expression with the aggregate call. Not a column
+    // the grouping settles: it has one value a group and sorts by that. The
+    // match is by the column's bare name, so `order by metadata_items.id`
+    // beside `count(media_items.id)` sorted by the count.
     if has_group_by && !has_distinct {
         if let Some(ob) = &mut q.order_by {
             if let OrderByKind::Expressions(exprs) = &mut ob.kind {
                 for oe in exprs.iter_mut() {
+                    let settled = expr_in_group_by(&oe.expr, &gb_exprs)
+                        || matches!(&oe.expr, Expr::CompoundIdentifier(p) if p.len() == 2
+                            && column_is_grouped(&p[0].value, &p[1].value, &gb_exprs));
+                    if settled {
+                        continue;
+                    }
                     if let Some(agg_expr) = find_agg_for_expr(&oe.expr, &agg_map) {
                         oe.expr = agg_expr;
                     }
@@ -186,13 +200,18 @@ fn transform_query(q: &mut Query) {
         });
     }
 
-    // NULLS FIRST: when GROUP BY + existing ORDER BY, add NULLS FIRST to each expr
+    // GROUP BY + existing ORDER BY: each expr that does not say where its
+    // NULLs go gets SQLite's place for them, first ascending and last
+    // descending. (This added NULLS FIRST whatever the direction, which for a
+    // descending term is PostgreSQL's own default and the wrong end.) A term
+    // Plex never leaves NULL is not told, as in any other statement
+    // (query.rs, state_sqlite_null_order).
     if is_select && has_group_by && !has_distinct {
         if let Some(ref mut ob) = q.order_by {
             if let OrderByKind::Expressions(ref mut exprs) = ob.kind {
                 for oe in exprs.iter_mut() {
-                    if oe.options.nulls_first.is_none() {
-                        oe.options.nulls_first = Some(true);
+                    if oe.options.nulls_first.is_none() && !crate::query::sorts_no_null(&oe.expr) {
+                        oe.options.nulls_first = Some(oe.options.asc != Some(false));
                     }
                 }
             }
@@ -329,8 +348,10 @@ fn exprs_equivalent(a: &Expr, b: &Expr) -> bool {
     format!("{}", a).to_lowercase() == format!("{}", b).to_lowercase()
 }
 
-/// Extract table names (or aliases) from the FROM clause.
-fn collect_table_names_from_from(from: &[TableWithJoins]) -> Vec<String> {
+/// Extract table names (or aliases) from the FROM clause, as written there:
+/// Plex has aliases with capitals (`grandparentsSettings`), which are quoted by
+/// now and are another name in lower case.
+fn collect_table_names_from_from(from: &[TableWithJoins]) -> Vec<Ident> {
     let mut names = Vec::new();
     for twj in from {
         if let Some(name) = table_factor_name(&twj.relation) {
@@ -346,26 +367,26 @@ fn collect_table_names_from_from(from: &[TableWithJoins]) -> Vec<String> {
 }
 
 /// Get the effective name (alias or table name) from a TableFactor.
-fn table_factor_name(tf: &TableFactor) -> Option<String> {
+fn table_factor_name(tf: &TableFactor) -> Option<Ident> {
     match tf {
         TableFactor::Table { name, alias, .. } => {
             if let Some(a) = alias {
-                Some(a.name.value.to_lowercase())
+                Some(a.name.clone())
             } else {
                 name.0.last().and_then(|p| match p {
-                    ObjectNamePart::Identifier(i) => Some(i.value.to_lowercase()),
+                    ObjectNamePart::Identifier(i) => Some(i.clone()),
                     _ => None,
                 })
             }
         }
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.value.to_lowercase()),
+        TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.clone()),
         _ => None,
     }
 }
 
 /// Build a `table.id` compound identifier expression.
-fn make_table_dot_id(table: &str) -> Expr {
-    Expr::CompoundIdentifier(vec![Ident::new(table), Ident::new("id")])
+fn make_table_dot_id(table: &Ident) -> Expr {
+    Expr::CompoundIdentifier(vec![table.clone(), Ident::new("id")])
 }
 
 /// Collect SELECT projection columns that are not aggregates and not in GROUP BY.
@@ -393,7 +414,7 @@ fn collect_missing_cols(
                 if let SelectItemQualifiedWildcardKind::ObjectName(ref name) = kind {
                     if let Some(last) = name.0.last() {
                         let table_name = match last {
-                            ObjectNamePart::Identifier(i) => i.value.to_lowercase(),
+                            ObjectNamePart::Identifier(i) => i.clone(),
                             _ => continue,
                         };
                         let id_expr = make_table_dot_id(&table_name);
@@ -550,6 +571,509 @@ fn make_min(expr: Expr) -> Expr {
         over: None,
         within_group: vec![],
     })
+}
+
+// ─── One row a group ─────────────────────────────────────────────────────────
+
+/// The derived table `pick_one_row_per_group` selects from.
+const PICKED: &str = "picked";
+
+/// Rewrites a grouped SELECT of columns its GROUP BY does not settle so that
+/// it answers one row a group, as SQLite does.
+///
+/// SQLite takes such a column from one row of the group: the row that holds
+/// the value when the statement asks for a single `max()` or `min()`, else
+/// the first it read. PostgreSQL refuses the statement, and adding the column
+/// to the GROUP BY, which is what `collect_missing_cols` does, makes it valid
+/// by splitting the group. Plex's On Deck asks for a show's latest view,
+/// `select grandparents.id, ..., parent_index, "index", max(viewed_at) ...
+/// group by grandparents.id`, and got a row for every episode ever watched;
+/// a listing grouped by title (`group by lower(metadata_items.title)`)
+/// listed every item.
+///
+/// PostgreSQL's own word for it is DISTINCT ON, with the aggregates read as
+/// window functions over the same grouping:
+///
+/// ```sql
+/// SELECT picked.c1 AS id, picked.c2 AS "index", picked.c3 AS max FROM (
+///   SELECT DISTINCT ON (g.id) g.id AS c1, v."index" AS c2,
+///          max(v.at) OVER (PARTITION BY g.id) AS c3
+///     FROM ... ORDER BY g.id, v.at DESC NULLS LAST, v.id, g.id
+/// ) AS picked ORDER BY picked.c3 DESC
+/// ```
+///
+/// A column selected this way keeps its table and column in the result's
+/// description, which is where its declared type is read from.
+///
+/// Left as it was, columns added to the GROUP BY: a statement whose selected
+/// columns are all settled, and its sort with them (nothing is split), and one this form cannot say
+/// (a HAVING, a wildcard, an aggregate over DISTINCT values, a subquery in
+/// what is selected or ordered by, an expression with no name of its own).
+fn pick_one_row_per_group(q: &mut Query) {
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return;
+    };
+    let GroupByExpr::Expressions(group_by, modifiers) = &sel.group_by else {
+        return;
+    };
+    if group_by.is_empty()
+        || !modifiers.is_empty()
+        || !matches!(sel.distinct, None | Some(Distinct::Distinct))
+        || sel.having.is_some()
+        || sel.qualify.is_some()
+        || !sel.named_window.is_empty()
+    {
+        return;
+    }
+
+    // The selected expressions and the names they are answered under.
+    let mut selected: Vec<(Expr, Ident)> = Vec::new();
+    for item in &sel.projection {
+        let named = match item {
+            SelectItem::ExprWithAlias { expr, alias } => Some((expr.clone(), alias.clone())),
+            SelectItem::UnnamedExpr(e) => output_name(e).map(|name| (e.clone(), name)),
+            _ => None,
+        };
+        let Some(named) = named else { return };
+        selected.push(named);
+    }
+
+    // The grouping, with a select alias or position as what it stands for.
+    let alias_map = build_alias_map(&sel.projection);
+    let mut keys: Vec<Expr> = Vec::new();
+    for g in group_by {
+        let mut key = g.clone();
+        if let Some(n) = position_of(&key) {
+            let Some((e, _)) = n.checked_sub(1).and_then(|i| selected.get(i)) else {
+                return;
+            };
+            key = e.clone();
+        } else {
+            expand_aliases_in_expr(&mut key, &alias_map);
+        }
+        keys.push(key);
+    }
+
+    // One row a group is distinct already when the grouping is selected.
+    if sel.distinct.is_some()
+        && !keys
+            .iter()
+            .all(|k| selected.iter().any(|(e, _)| exprs_equivalent(e, k)))
+    {
+        return;
+    }
+
+    let mut order: Vec<OrderByExpr> = match &q.order_by {
+        None => vec![],
+        Some(OrderBy {
+            kind: OrderByKind::Expressions(exprs),
+            interpolate: None,
+        }) => exprs.clone(),
+        Some(_) => return,
+    };
+    if !keys.iter().all(is_plain_key) || order.iter().any(|oe| is_rowid(&oe.expr)) {
+        return;
+    }
+
+    let mut extremes: Vec<Function> = Vec::new();
+    for e in selected
+        .iter()
+        .map(|(e, _)| e)
+        .chain(order.iter().map(|oe| &oe.expr))
+    {
+        if !note_aggregates(e, &mut extremes) {
+            return;
+        }
+    }
+
+    // Settled, there is nothing to pick: unless the sort reads a column that
+    // is not, which SQLite takes from the row of the extreme too. With no
+    // extreme SQLite's row is its own affair, and `settle_ungrouped_columns`
+    // answers. The extreme's own column sorts as the extreme does.
+    if selected.iter().all(|(e, _)| is_settled(e, &keys)) {
+        let [extreme] = extremes.as_slice() else {
+            return;
+        };
+        let of = sole_argument(extreme);
+        let settled = |oe: &OrderByExpr| {
+            let mut e = oe.expr.clone();
+            expand_aliases_in_expr(&mut e, &alias_map);
+            position_of(&e).is_some()
+                || is_settled(&e, &keys)
+                || of.is_some_and(|of| exprs_equivalent(&e, of))
+        };
+        if order.iter().all(settled) {
+            return;
+        }
+    }
+
+    // Which row stands for its group: the extreme's, then the first by id.
+    let mut pick: Vec<OrderByExpr> = keys.iter().cloned().map(plain_order).collect();
+    if let [extreme] = extremes.as_slice() {
+        if let Some(of) = sole_argument(extreme) {
+            pick.push(OrderByExpr {
+                expr: of.clone(),
+                options: OrderByOptions {
+                    asc: Some(func_name_str(extreme) == "min"),
+                    nulls_first: Some(false),
+                },
+                with_fill: None,
+            });
+        }
+    }
+    pick.extend(
+        tables_with_an_id(&sel.from)
+            .iter()
+            .map(|t| plain_order(make_table_dot_id(t))),
+    );
+
+    let mut inner_items: Vec<SelectItem> = Vec::new();
+    let mut outer_items: Vec<SelectItem> = Vec::new();
+    for (i, (mut expr, name)) in selected.into_iter().enumerate() {
+        window_aggregates(&mut expr, &keys);
+        let column = Ident::new(format!("c{}", i + 1));
+        inner_items.push(SelectItem::ExprWithAlias {
+            expr,
+            alias: column.clone(),
+        });
+        outer_items.push(SelectItem::ExprWithAlias {
+            expr: picked_column(column),
+            alias: name,
+        });
+    }
+    for (i, oe) in order.iter_mut().enumerate() {
+        // A position or a select alias means the same outside.
+        if position_of(&oe.expr).is_some() {
+            continue;
+        }
+        if let Expr::Identifier(id) = &oe.expr {
+            if alias_map.iter().any(|(a, _)| *a == id.value.to_lowercase()) {
+                continue;
+            }
+        }
+        // The collation stays with the sort it is for.
+        let mut target = &mut oe.expr;
+        while let Expr::Collate { expr, .. } | Expr::Nested(expr) = target {
+            target = expr.as_mut();
+        }
+        let column = Ident::new(format!("o{}", i + 1));
+        let mut expr = std::mem::replace(target, picked_column(column.clone()));
+        window_aggregates(&mut expr, &keys);
+        inner_items.push(SelectItem::ExprWithAlias {
+            expr,
+            alias: column,
+        });
+    }
+    if order.is_empty() {
+        let mut first = plain_order(Expr::Value(ValueWithSpan {
+            value: Value::Number("1".to_string(), false),
+            span: Span::empty(),
+        }));
+        first.options.nulls_first = Some(true);
+        order.push(first);
+    }
+
+    let mut inner = sel.as_ref().clone();
+    let mut outer = sel.as_ref().clone();
+    // A select alias the WHERE reads goes by another name inside.
+    crate::query::expand_projection_aliases(&mut inner);
+    inner.distinct = Some(Distinct::On(keys));
+    inner.group_by = GroupByExpr::Expressions(vec![], vec![]);
+    inner.projection = inner_items;
+
+    // One row a group is distinct already, checked above; left in place, what
+    // the ORDER BY reads would be added to the columns Plex asked for.
+    outer.distinct = None;
+    outer.group_by = GroupByExpr::Expressions(vec![], vec![]);
+    outer.selection = None;
+    outer.projection = outer_items;
+    outer.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(Query {
+                with: None,
+                body: Box::new(SetExpr::Select(Box::new(inner))),
+                order_by: Some(OrderBy {
+                    kind: OrderByKind::Expressions(pick),
+                    interpolate: None,
+                }),
+                limit_clause: None,
+                fetch: None,
+                locks: vec![],
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+                pipe_operators: vec![],
+            }),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: Ident::new(PICKED),
+                columns: vec![],
+            }),
+            sample: None,
+        },
+        joins: vec![],
+    }];
+    *q.body = SetExpr::Select(Box::new(outer));
+    q.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(order),
+        interpolate: None,
+    });
+}
+
+fn picked_column(column: Ident) -> Expr {
+    Expr::CompoundIdentifier(vec![Ident::new(PICKED), column])
+}
+
+fn plain_order(expr: Expr) -> OrderByExpr {
+    OrderByExpr {
+        expr,
+        options: OrderByOptions {
+            asc: None,
+            nulls_first: None,
+        },
+        with_fill: None,
+    }
+}
+
+/// `2` in `GROUP BY 2` or `ORDER BY 2`.
+fn position_of(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Value(ValueWithSpan {
+            value: Value::Number(n, _),
+            ..
+        }) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The name PostgreSQL gives a selected expression that has no alias, for the
+/// ones that have one of their own: a column's, a function's.
+fn output_name(e: &Expr) -> Option<Ident> {
+    match e {
+        Expr::Identifier(i) => Some(i.clone()),
+        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+        Expr::Nested(inner) => output_name(inner),
+        Expr::Function(f) => match f.name.0.last() {
+            Some(ObjectNamePart::Identifier(i)) => Some(Ident::new(i.value.to_lowercase())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The tables of `plex_schema.sql` that have an `id`, in order.
+pub const TABLES_WITH_AN_ID: &[&str] = &[
+    "accounts",
+    "activities",
+    "blobs",
+    "custom_channels",
+    "devices",
+    "directories",
+    "download_queue_items",
+    "download_queues",
+    "external_metadata_items",
+    "external_metadata_sources",
+    "hub_templates",
+    "library_section_permissions",
+    "library_sections",
+    "locatables",
+    "location_places",
+    "locations",
+    "media_grabs",
+    "media_item_settings",
+    "media_items",
+    "media_part_settings",
+    "media_parts",
+    "media_provider_resources",
+    "media_stream_settings",
+    "media_streams",
+    "media_subscriptions",
+    "metadata_agent_provider_group_items",
+    "metadata_agent_provider_groups",
+    "metadata_agent_providers",
+    "metadata_item_accounts",
+    "metadata_item_clusterings",
+    "metadata_item_clusters",
+    "metadata_item_setting_markers",
+    "metadata_item_settings",
+    "metadata_item_views",
+    "metadata_items",
+    "metadata_relations",
+    "play_queue_generators",
+    "play_queue_items",
+    "play_queues",
+    "plugin_prefixes",
+    "plugins",
+    "preferences",
+    "remote_id_translation",
+    "schema_migrations",
+    "section_locations",
+    "statistics_bandwidth",
+    "statistics_media",
+    "statistics_resources",
+    "taggings",
+    "tags",
+    "versioned_metadata_items",
+    "view_settings",
+];
+
+/// The names in FROM, as written there, whose rows an `id` puts in order: the
+/// tables known to have one. A subquery, a WITH name, a search index or a
+/// table this does not know may have none, and naming it would refuse the
+/// statement for the sake of which of several equal rows is taken.
+fn tables_with_an_id(from: &[TableWithJoins]) -> Vec<Ident> {
+    from.iter()
+        .flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)))
+        .filter(|tf| match tf {
+            TableFactor::Table { name, .. } => name.0.last().is_some_and(|p| {
+                matches!(p, ObjectNamePart::Identifier(i)
+                    if TABLES_WITH_AN_ID.contains(&i.value.to_lowercase().as_str()))
+            }),
+            _ => false,
+        })
+        .filter_map(table_factor_name)
+        .collect()
+}
+
+/// Whether PostgreSQL's planner can be given `e` as a grouping more than
+/// once: `query` rewrites a CASE and a comparison where it finds them, which
+/// is not in every place this form repeats the key, and DISTINCT ON has to
+/// match the ORDER BY to the letter.
+fn is_plain_key(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => true,
+        Expr::Nested(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => is_plain_key(inner),
+        Expr::Function(f) => match &f.args {
+            FunctionArguments::List(al) => al.args.iter().all(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => is_plain_key(e),
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `rowid`, which `query` takes out of an ORDER BY where it finds it there.
+fn is_rowid(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(i) => i.value.eq_ignore_ascii_case("rowid"),
+        _ => false,
+    }
+}
+
+/// An aggregate call. `max(a, b)` and `min(a, b)` are not: SQLite's scalar
+/// functions of those names take two arguments or more, and `functions`
+/// writes them GREATEST and LEAST.
+fn is_aggregate_call(f: &Function) -> bool {
+    let name = func_name_str(f);
+    is_aggregate_name(&name)
+        && !(matches!(name.as_str(), "max" | "min")
+            && matches!(&f.args, FunctionArguments::List(al) if al.args.len() > 1))
+}
+
+/// Whether every column `e` reads outside an aggregate is settled by the
+/// grouping: see [`settle_ungrouped_columns`], whose rule this is, with an
+/// unqualified name settled by a key of that name or by any table's `id`.
+fn is_settled(e: &Expr, keys: &[Expr]) -> bool {
+    if keys.iter().any(|k| exprs_equivalent(e, k)) {
+        return true;
+    }
+    match e {
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            column_is_grouped(&parts[0].value, &parts[1].value, keys)
+        }
+        Expr::Identifier(ident) => keys.iter().any(|k| {
+            expr_column_key(k).is_some_and(|k| {
+                let bare = k.rsplit('.').next().unwrap_or(&k);
+                bare == "id" || bare == ident.value.to_lowercase()
+            })
+        }),
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => is_settled(inner, keys),
+        Expr::BinaryOp { left, right, .. } => is_settled(left, keys) && is_settled(right, keys),
+        Expr::Function(func) => {
+            if is_aggregate_call(func) || func.over.is_some() {
+                return true;
+            }
+            match &func.args {
+                FunctionArguments::List(al) => al.args.iter().all(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => is_settled(e, keys),
+                    _ => true,
+                }),
+                _ => true,
+            }
+        }
+        // Anything else is left to the rule it had.
+        _ => true,
+    }
+}
+
+/// Looks through `e` for what `pick_one_row_per_group` has to turn into a
+/// window function, and collects its distinct `max()` and `min()` calls.
+/// False for what has no such form.
+fn note_aggregates(e: &Expr, extremes: &mut Vec<Function>) -> bool {
+    visit_expressions(e, |x| {
+        match x {
+            Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
+                return ControlFlow::Break(())
+            }
+            Expr::Function(f) if f.over.is_some() => return ControlFlow::Break(()),
+            Expr::Function(f) if is_aggregate_call(f) => {
+                let plain = match &f.args {
+                    FunctionArguments::List(al) => {
+                        al.duplicate_treatment.is_none() && al.clauses.is_empty()
+                    }
+                    _ => false,
+                };
+                if !plain || f.filter.is_some() || !f.within_group.is_empty() {
+                    return ControlFlow::Break(());
+                }
+                if matches!(func_name_str(f).as_str(), "max" | "min")
+                    && !extremes
+                        .iter()
+                        .any(|k| k.to_string().eq_ignore_ascii_case(&f.to_string()))
+                {
+                    extremes.push(f.clone());
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    })
+    .is_continue()
+}
+
+fn sole_argument(f: &Function) -> Option<&Expr> {
+    match &f.args {
+        FunctionArguments::List(al) => match al.args.as_slice() {
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(e),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `max(x)` as `max(x) OVER (PARTITION BY <keys>)`.
+fn window_aggregates(e: &mut Expr, keys: &[Expr]) {
+    let _ = visit_expressions_mut(e, |x| {
+        if let Expr::Function(f) = x {
+            if is_aggregate_call(f) {
+                f.over = Some(WindowType::WindowSpec(WindowSpec {
+                    window_name: None,
+                    partition_by: keys.to_vec(),
+                    order_by: vec![],
+                    window_frame: None,
+                }));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 // ─── HAVING alias expansion ───────────────────────────────────────────────────
@@ -747,7 +1271,7 @@ mod tests {
 
     #[test]
     fn rewrite_groupby__groupby_plex_external_metadata() {
-        // Real Plex query: GROUP BY title, needs id,uri,etc. added
+        // Real Plex query: GROUP BY title, one row a title
         let r = translate(
             "SELECT external_metadata_items.id,uri,user_title,library_section_id,\
              metadata_type,year,added_at,updated_at,extra_data,title \
@@ -756,14 +1280,12 @@ mod tests {
         )
         .unwrap();
         let sql = r.sql.to_lowercase();
-        // id should be added to GROUP BY
-        let gb_pos = sql.find("group by").unwrap();
-        let after_gb = &sql[gb_pos..];
         assert!(
-            after_gb.contains("id") || after_gb.contains("external_metadata_items.id"),
-            "id should be in GROUP BY, got: {}",
+            sql.contains("select distinct on (title) external_metadata_items.id as c1"),
+            "{}",
             r.sql
         );
+        assert!(!sql.contains("group by"), "{}", r.sql);
     }
 
     #[test]
@@ -881,10 +1403,8 @@ mod tests {
     }
 
     /// An artist page's popular tracks, as Plex asks for them (2026-12-13:
-    /// every artist page of the first music section answered 500). The
-    /// joined album's and artist's columns in the ORDER BY are read through
-    /// min(); the track's own stay bare, settled by the id the SELECT adds
-    /// to the GROUP BY.
+    /// every artist page of the first music section answered 500): one track
+    /// a title, sorted by its own columns and its own album's and artist's.
     #[test]
     fn rewrite_groupby__order_by_joined_columns_under_group_by_title() {
         let r = translate(
@@ -902,21 +1422,14 @@ mod tests {
         .unwrap();
         let sql = r.sql.to_lowercase();
         for want in [
-            "min(grandparents.title_sort)",
-            "min(parents.title_sort)",
-            "min(parents.year)",
-            "group by lower(metadata_items.title), metadata_items.id",
-            "order by metadata_items.rating_count desc",
-            "metadata_items.absolute_index asc",
+            "select distinct on (lower(metadata_items.title)) metadata_items.id as c1",
+            "grandparents.title_sort as o2",
+            "order by picked.o1 desc nulls last, (picked.o2) collate plex.icu_root asc",
+            "limit 6",
         ] {
             assert!(sql.contains(want), "want {want:?} in: {}", r.sql);
         }
-        for unwanted in [
-            "min(metadata_items.rating_count)",
-            "min(metadata_items.title_sort)",
-            "min(metadata_items.id)",
-            "min(min(",
-        ] {
+        for unwanted in ["min(", "group by"] {
             assert!(!sql.contains(unwanted), "no {unwanted:?} in: {}", r.sql);
         }
     }

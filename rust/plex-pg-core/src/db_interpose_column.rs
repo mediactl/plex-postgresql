@@ -544,6 +544,7 @@ mod tests {
         )
         .unwrap();
 
+        let _symbols = crate::test_utils::sqlite_symbols_lock();
         let old = unsafe { orig_sqlite3_column_count };
         unsafe {
             orig_sqlite3_column_count = Some(shadow_column_count_stub);
@@ -576,6 +577,7 @@ mod tests {
         )
         .unwrap();
 
+        let _symbols = crate::test_utils::sqlite_symbols_lock();
         let old = unsafe { orig_sqlite3_column_decltype };
         unsafe {
             orig_sqlite3_column_decltype = Some(shadow_column_decltype_stub);

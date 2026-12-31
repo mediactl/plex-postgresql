@@ -275,6 +275,11 @@ def write_shadow(path):
         except OSError:
             pass
     db = sqlite3.connect(tmp)
+    # As the manager does (cluster-plex, pkg/plex/bootstrap/shadow.go): the
+    # schema is some 300 statements, and with a sync after each a busy disk
+    # made this 89 s, past the minute the shim waits for an answer.
+    db.execute("PRAGMA journal_mode = MEMORY")
+    db.execute("PRAGMA synchronous = OFF")
     with open(SQLITE_SCHEMA) as f:
         for stmt in f.read().split(";\n"):
             try:

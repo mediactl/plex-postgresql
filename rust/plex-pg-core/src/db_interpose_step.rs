@@ -28,10 +28,8 @@ static LOADONE_STEP_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 use cached::step_handle_cached_stmt;
 use retry::{maybe_retry_step, note_pg_conn_error};
-use support::{
-    call_sqlite3_db_handle, call_sqlite3_sql, orig_step, pg_exception_note_phase,
-    shim_alloc_maybe_log,
-};
+pub(crate) use support::call_sqlite3_db_handle;
+use support::{call_sqlite3_sql, orig_step, pg_exception_note_phase, shim_alloc_maybe_log};
 
 /// Real `sqlite3_step` as the shim calls it, for other modules' tests.
 #[cfg(test)]

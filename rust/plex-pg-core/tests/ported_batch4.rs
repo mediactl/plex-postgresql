@@ -704,7 +704,7 @@ fn plex_viewed_at_order_by() {
 
 #[test]
 fn plex_external_metadata_group_by() {
-    // Real Plex query: GROUP BY title, needs id,uri,etc. added
+    // Real Plex query: one row a title, not a row for each id it has
     let r = translate(
         "SELECT external_metadata_items.id,uri,user_title,library_section_id,\
          metadata_type,year,added_at,updated_at,extra_data,title \
@@ -713,13 +713,8 @@ fn plex_external_metadata_group_by() {
     )
     .unwrap();
     let sql = r.sql.to_lowercase();
-    let gb_pos = sql.find("group by").expect("Expected GROUP BY in output");
-    let after_gb = &sql[gb_pos..];
-    assert!(
-        after_gb.contains("id") || after_gb.contains("external_metadata_items.id"),
-        "id should be added to GROUP BY, got: {}",
-        r.sql
-    );
+    assert!(sql.contains("select distinct on (title)"), "{}", r.sql);
+    assert!(!sql.contains("group by"), "{}", r.sql);
 }
 
 #[test]

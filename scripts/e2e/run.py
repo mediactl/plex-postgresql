@@ -18,6 +18,8 @@ Options (before or after the command's arguments):
                          checks that ask what Plex itself answers run, which is what shows they are Plex's.
                          With --from VERSION it starts on that stock release first: what Plex's own
                          upgrade does, on SQLite
+    --apply FILE         with --from: a migration applied by hand (docs/migrations.md), run on the database
+                         between the two servers, with neither up (repeatable, in the order given)
     --expect-migration V a schema_migrations version the server under test must have recorded (repeatable)
     --keep               leave the rig up after `all`
 
@@ -49,7 +51,7 @@ STORE = os.path.join(HOME, "induced.json")
 
 
 def parse(argv):
-    opts = {"image": None, "plex_version": None, "from": None, "stock": None, "keep": False, "migrations": []}
+    opts = {"image": None, "plex_version": None, "from": None, "stock": None, "keep": False, "migrations": [], "apply": []}
     rest = []
     it = iter(argv)
     for a in it:
@@ -57,12 +59,19 @@ def parse(argv):
             opts["keep"] = True
         elif a == "--expect-migration":
             opts["migrations"].append(next(it))
+        elif a == "--apply":
+            opts["apply"].append(os.path.abspath(next(it)))
         elif a in ("--image", "--plex-version", "--from", "--stock"):
             opts[a[2:].replace("-", "_")] = next(it)
         elif a.startswith("--"):
             raise SystemExit("unknown option %s\n%s" % (a, __doc__))
         else:
             rest.append(a)
+    if opts["apply"] and (opts["stock"] or not opts["from"]):
+        raise SystemExit("--apply goes with --from, on the shim's PostgreSQL")
+    for f in opts["apply"]:
+        if not os.path.isfile(f):
+            raise SystemExit("no migration %s" % f)
     return opts, rest
 
 
@@ -177,6 +186,12 @@ def upgrade(opts, groups):
     old = dict(state, migrations=[])
     before = test([g for g in suite.BEFORE_UPGRADE if not groups or g in groups] + ["gate"], os.path.join(out, "before"), old)
     kept = suite.snapshot(context(old, os.path.join(out, "before")))
+    if opts["apply"]:
+        rig.docker("stop", "-t", "90", rig.PLEX, timeout=200)
+        for f in opts["apply"]:
+            with open(f) as sql:
+                rig.pg_admin(sql.read())
+            print("applied %s" % os.path.basename(f), flush=True)
     started = time.time()
     rig.plex_up(new, MEDIA, stock=stock)
     with open(STORE) as f:

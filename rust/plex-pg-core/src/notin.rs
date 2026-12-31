@@ -372,7 +372,7 @@ mod tests {
         let out = sql(&input);
         let expected = format!(
             "AND (metadata_items.metadata_type = 1 AND ({} AND {})) \
-             GROUP BY tags.id ORDER BY count(*) DESC NULLS FIRST LIMIT 100",
+             GROUP BY tags.id ORDER BY count(*) DESC LIMIT 100",
             excluded("metadata_items.id", 171983),
             excluded("metadata_items.id", 172984),
         );

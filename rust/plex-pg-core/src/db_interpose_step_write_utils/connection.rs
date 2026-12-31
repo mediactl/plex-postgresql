@@ -171,52 +171,17 @@ pub extern "C" fn rust_step_write_prepare_connection(
                 1,
             );
             log_error("=== END DIAGNOSTIC ===");
-            log_error("STEP WRITE: Attempting PQreset...");
-            crate::libpq_helpers::rust_pq_reset(ec.conn);
-            crate::pg_client::txn::forget_connection(exec_conn);
-            if crate::libpq_helpers::rust_pq_status(ec.conn) != CONNECTION_OK {
-                log_error("STEP WRITE: PQreset failed, trying fresh PQconnectdb...");
-                crate::pg_client::rust_stmt_cache_clear(exec_conn as *mut c_void);
-                crate::libpq_helpers::rust_pq_finish(ec.conn);
-                ec.conn = std::ptr::null_mut();
-
-                let cfg = pg_config_get();
-                if cfg.is_null() {
-                    log_error("STEP WRITE: pg_config_get returned NULL");
-                    ec.is_pg_active = 0;
-                    conn_guard.unlock();
-                    stmt.write_executed = 1;
-                    _stmt_guard = None; // unlock
-                    if !pg_conn_error_out.is_null() {
-                        *pg_conn_error_out = 1;
-                    }
-                    return STEP_RESULT_ERROR;
+            if let Err(msg) =
+                crate::db_interpose_conn_utils::recover_connection(exec_conn, "STEP WRITE")
+            {
+                log_error(&msg);
+                conn_guard.unlock();
+                stmt.write_executed = 1;
+                _stmt_guard = None; // unlock
+                if !pg_conn_error_out.is_null() {
+                    *pg_conn_error_out = 1;
                 }
-
-                let new_write_conn = connect_new(&*cfg);
-                if crate::libpq_helpers::rust_pq_status(new_write_conn) == CONNECTION_OK {
-                    ec.conn = new_write_conn;
-                    ec.is_pg_active = 1;
-                    log_info("STEP WRITE: fresh connection succeeded (reconnected)");
-                    apply_pg_session_settings(ec.conn, &*cfg, ec.db_path.as_ptr());
-                } else {
-                    let reset_err = crate::libpq_helpers::rust_pq_error_message(new_write_conn);
-                    log_error(&format!(
-                        "STEP WRITE: fresh connection also failed: {}",
-                        cstr_to_string_or(reset_err, "(null)")
-                    ));
-                    crate::libpq_helpers::rust_pq_finish(new_write_conn);
-                    ec.is_pg_active = 0;
-                    conn_guard.unlock();
-                    stmt.write_executed = 1;
-                    _stmt_guard = None; // unlock
-                    if !pg_conn_error_out.is_null() {
-                        *pg_conn_error_out = 1;
-                    }
-                    return STEP_RESULT_ERROR;
-                }
-            } else {
-                log_error("STEP WRITE: PQreset succeeded, connection recovered");
+                return STEP_RESULT_ERROR;
             }
             // The connection is back and the transaction this write was part
             // of is not: on the new session it would be committed on its own.

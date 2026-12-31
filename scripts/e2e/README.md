@@ -36,6 +36,7 @@ python3 scripts/e2e/run.py down
 | `--plex-version V` | the build's `PLEX_VERSION`, to test the tree on another Plex release |
 | `--stock VERSION` | `plexinc/pms-docker:VERSION` with no shim and no PostgreSQL: the reference. With `--from OLDVERSION` the stock server starts on that release first: what an upgrade does where there is no shim |
 | `--from IMAGE` | start on this image, run the checks, then move to the image under test on the same database and configuration and run every check again: an upgrade |
+| `--apply FILE` | with `--from`: a migration applied by hand (`docs/migrations.md`), run between the two servers with neither up (repeatable). What it brings, such as `browse.numeric-sort`, fails after the upgrade without it |
 | `--expect-migration V` | a `schema_migrations` version the server under test has to record (repeatable) |
 | `--keep` | leave the rig up after `all` |
 
@@ -113,18 +114,8 @@ and the gate leaves that out.
 
 ## Known gaps
 
-Faults the suite found on `main` that are not fixed. Each is a check marked
-`gap=`, with the cause in its text:
-
-| Check | Fault |
-| --- | --- |
-| `browse.numeric-sort` | a title sort reads digits one by one ("Zz 10" before "Zz 2"): Plex's `icu_root` compares a run of digits as a number, `plex.icu_root` is ICU's root locale without that |
-| `browse.grouped-tracks` | a listing grouped by title lists every track: the rewriter adds `metadata_items.id` to Plex's `GROUP BY` |
-| `state.null-order` | a descending sort lists the items with no value first: PostgreSQL sorts NULL above every value, SQLite below |
-| `state.next-episode` | On Deck never lists a show's next episode (fixed on the unmerged branch `upstream-compare-2026-11-26`) |
-| `state.auto-select` | a fresh server picks a subtitle for every film that has one: `schema/seed_data.sql` seeds the first account's `auto_select_audio` and `auto_select_subtitle` as `1`, where Plex's own first start stores `'t'` and reads it as off |
-| `resilience.clean-stop` | the server never exits when its container is stopped and is killed when the grace runs out: `subreaper` forwards SIGTERM to its own process group, itself included, without end |
-| `resilience.reconnect` | after PostgreSQL has come back, the first request on each pooled connection is answered 500: the shim finds the session gone while it steps the statement, reports that, and opens another for the next request. Sixteen clients at once find them all inside `resilience.postgres-restart`'s window, so no later check meets one |
+None is recorded. A fault the suite finds and nobody fixes at once is marked
+on its check, `gap="<the cause>"`, and listed here.
 
 ## Not covered, and why
 

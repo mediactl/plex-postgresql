@@ -134,8 +134,18 @@ fn common_helpers_simple_str_replace_sql_transform() {
     );
 }
 
+// The tracker and its total are the process's: three tests here reset them and
+// then count from one, and run together one's reset landed between another's
+// two calls (a count of 1 where 2 was expected, about one run in thirty on a
+// loaded machine). They take turns.
+fn exception_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn exception_tracker_increments_for_same_type() {
+    let _serialised = exception_test_lock();
     rust_reset_exception_tracking();
     let name = CString::new("TestException").unwrap();
 
@@ -150,6 +160,7 @@ fn exception_tracker_increments_for_same_type() {
 
 #[test]
 fn exception_tracking_reset_clears_counts() {
+    let _serialised = exception_test_lock();
     rust_reset_exception_tracking();
     let name = CString::new("ResetException").unwrap();
     let t1 = rust_get_exception_tracker(name.as_ptr());
@@ -162,6 +173,7 @@ fn exception_tracking_reset_clears_counts() {
 
 #[test]
 fn common_handle_exception_increments_total_count() {
+    let _serialised = exception_test_lock();
     rust_reset_exception_tracking();
     unsafe {
         *tls_column_type_calls_ptr() = 1;
@@ -188,18 +200,16 @@ fn common_handle_exception_increments_total_count() {
 
 #[test]
 fn common_load_sqlite_symbols_sets_pointers() {
-    unsafe {
-        super::orig_sqlite3_open = None;
-        super::orig_sqlite3_prepare_v2 = None;
-        super::orig_sqlite3_column_decltype = None;
-    }
-
+    // No handle loads nothing and takes nothing away. The pointers are the
+    // process's and other tests load them while this one runs, so they are
+    // not cleared here first and not expected empty after: this test did
+    // both, pulled the functions from under a test using them and failed
+    // when another had loaded them in between.
+    let _symbols = crate::test_utils::sqlite_symbols_lock();
+    let had_open = unsafe { super::orig_sqlite3_open }.is_some();
     rust_common_load_sqlite_symbols(std::ptr::null_mut());
-    unsafe {
-        let open = super::orig_sqlite3_open;
-        let prepare = super::orig_sqlite3_prepare_v2;
-        assert!(open.is_none());
-        assert!(prepare.is_none());
+    if had_open {
+        assert!(unsafe { super::orig_sqlite3_open }.is_some());
     }
 
     let mut handle = std::ptr::null_mut();
@@ -236,11 +246,10 @@ fn common_load_sqlite_symbols_sets_pointers() {
         assert!(decltype.is_some());
     }
 
-    if handle != RTLD_DEFAULT {
-        unsafe {
-            libc::dlclose(handle);
-        }
-    }
+    // The library is never closed. The pointers just loaded are the
+    // process's, read by every other test in this binary, and closing it left
+    // them pointing into unmapped memory: whichever test ran a bind next
+    // jumped there (a SIGSEGV about one run in twenty on a loaded machine).
 }
 
 #[test]

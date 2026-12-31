@@ -25,6 +25,7 @@ mod pool_state;
 mod registry;
 mod registry_api;
 mod session;
+pub(crate) use session::pg_set_socket_timeout as set_socket_timeout;
 mod support;
 mod threading;
 mod tls_cache;
