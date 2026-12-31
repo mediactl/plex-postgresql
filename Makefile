@@ -49,7 +49,7 @@ else
     WHOLE_ARCHIVE = -Wl,--whole-archive $(RUST_TRANSLATOR_LIB) -Wl,--no-whole-archive
 endif
 
-.PHONY: all clean install test macos linux run stop unit-test ci-test interpose-build-check ffi-header ffi-header-check test-recursion test-crash test-params test-logging test-soci test-fork test-fts test-buffer test-reaper test-upsert test-parity test-uri test-stmt-free test-bind-mismatch
+.PHONY: all clean install test macos linux run stop unit-test ci-test e2e e2e-stock interpose-build-check ffi-header ffi-header-check test-recursion test-crash test-params test-logging test-soci test-fork test-fts test-buffer test-reaper test-upsert test-parity test-uri test-stmt-free test-bind-mismatch
 
 all: $(TARGET)
 
@@ -430,6 +430,19 @@ release-linux:
 			README.md LICENSE THIRD_PARTY_LICENSES CHANGELOG.md RELEASE_NOTES.md INSTALL.md scripts/
 	@echo "  ✓ $(RELEASE_DIR)/plex-postgresql-v$(VERSION)-linux.tar.gz"
 	@ls -lh $(RELEASE_DIR)/plex-postgresql-v$(VERSION)-linux.tar.gz
+
+# The end-to-end suite (scripts/e2e/README.md): Plex Media Server on this
+# tree's shim and a PostgreSQL of its own, every feature checked over HTTP.
+# Needs docker, python3 and ffmpeg. E2E_ARGS passes options through, e.g.
+#   make e2e E2E_ARGS="--plex-version 1.43.6.11212-fa660d0cd --from <image in use>"
+e2e:
+	python3 scripts/e2e/run.py all $(E2E_ARGS)
+
+# The same checks against a stock server of E2E_STOCK, with no shim: what
+# shows that an expectation of the suite is Plex's behaviour and not the shim's.
+E2E_STOCK ?= $(shell sed -n 's/^ARG PLEX_VERSION=//p' Dockerfile.standalone)
+e2e-stock:
+	E2E_NAME=pgpe2es E2E_PORT=8096 E2E_HOME=$(CURDIR)/.e2e/stock python3 scripts/e2e/run.py all --stock $(E2E_STOCK) $(E2E_ARGS)
 
 # Full release (macOS + Linux)
 release-all: release release-linux

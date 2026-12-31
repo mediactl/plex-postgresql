@@ -13,3 +13,4 @@ release
 target
 rust/**/target
 rust/sql-translator/target
+.e2e

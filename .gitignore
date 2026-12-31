@@ -124,3 +124,10 @@ schema/*_old.sql
 # Local translator planning docs (kept out of git by request)
 /SUPPORTED_SQLITE_SUBSET.md
 /KNOWN_GAPS.md
+
+# The end-to-end suite keeps its media, tuner files and results here (scripts/e2e).
+.e2e/
+
+# Python
+*.pyc
+__pycache__/
