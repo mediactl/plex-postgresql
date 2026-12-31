@@ -13,6 +13,7 @@ Entry point: `docs/translator/README.md`
 - `rewrite/idempotence`
 - `rewrite/placeholders`
 - `rewrite/groupby`
+- `rewrite/notin`
 - `rewrite/distinct-orderby`
 - `compat/backticks`
 - `compat/aliases`

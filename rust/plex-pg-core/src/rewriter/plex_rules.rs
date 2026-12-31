@@ -1,12 +1,13 @@
 use sqlparser::ast::Statement;
 
-use crate::{collation, groupby, query};
+use crate::{collation, groupby, notin, query};
 
 use super::rules::{RewriteContext, RewriteRule};
 
 struct GroupByRule;
 struct QueryRule;
 struct CollationRule;
+struct NotInRule;
 
 impl RewriteRule for GroupByRule {
     fn name(&self) -> &'static str {
@@ -38,10 +39,23 @@ impl RewriteRule for CollationRule {
     }
 }
 
+// Last: it sees a statement as the rules before it leave it, and only
+// rewrites its tag exclusions (`NOT IN` over a tag's items).
+impl RewriteRule for NotInRule {
+    fn name(&self) -> &'static str {
+        "notin"
+    }
+
+    fn apply(&self, stmt: &mut Statement, _ctx: &mut RewriteContext<'_>) {
+        notin::transform(stmt);
+    }
+}
+
 pub fn plex_rules() -> Vec<Box<dyn RewriteRule>> {
     vec![
         Box::new(GroupByRule),
         Box::new(QueryRule),
         Box::new(CollationRule),
+        Box::new(NotInRule),
     ]
 }

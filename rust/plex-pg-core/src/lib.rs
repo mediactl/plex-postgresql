@@ -61,6 +61,7 @@ pub mod guide_swap;
 pub mod guide_writer;
 pub mod keywords;
 pub mod libpq_helpers;
+pub mod notin;
 pub mod pg_client;
 pub mod pg_client_stmt_cache;
 pub mod pg_config;

@@ -21,6 +21,7 @@ A living map of SQLite surface area vs. translator support, with direct pointers
 | Identifier quoting (backticks) | Supported | `compat/backticks` | `rust/plex-pg-core/src/quotes.rs`, `rust/plex-pg-core/src/emit.rs` | Backticks → double quotes. |
 | DISTINCT + ORDER BY | Supported | `rewrite/distinct-orderby` | `rust/plex-pg-core/src/query.rs` (distinct_fix tests) | Adds missing select items. |
 | GROUP BY strictness | Supported | `rewrite/groupby` | `rust/plex-pg-core/src/groupby.rs` | Adds non-aggregate columns. |
+| Tag exclusion (`id NOT IN` a tag's items) | Supported | `rewrite/notin` | `rust/plex-pg-core/src/notin.rs` | Written as `<> ALL(ARRAY(...))`, the same test in a form PostgreSQL estimates. Only a subquery that names its tags by id. |
 | Function rewrites (IFNULL, IIF, STRFTIME, etc.) | Supported | `subset/core` | `rust/plex-pg-core/src/functions.rs`, `rust/plex-pg-core/src/emit.rs` | Includes common Plex patterns. |
 | JSON functions / operators | Partial | `subset/json` | `rust/plex-pg-core/src/functions.rs`, `rust/plex-pg-core/src/query.rs` | JSONPath fallback used for some patterns. |
 | FTS MATCH rewrite | Partial | `subset/fts` | `rust/plex-pg-core/src/db_interpose_helpers_tests.rs` | Limited to known Plex queries. The schema side -- the `fts4_*` views, `plex.fold`, `plex.fts_query`, the GIN expression indexes, `plex.spellfix_suggest` -- is in `docs/translator/KNOWN_GAPS.md` ("Schema-side support"). |
