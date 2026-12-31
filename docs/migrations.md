@@ -8,9 +8,10 @@ and the migration's end state is the fresh file's (`schema/migrations/`'s
 functions, views, indexes and triggers are the ones `plex_schema.sql`
 declares, sliced from the same text).
 
-Nothing applies a migration on its own: neither the entrypoints nor
+Nothing applies those files on its own: neither the entrypoints nor
 cluster-plex's bootstrap look in `schema/migrations/`. Apply each one by hand,
-once, in date order.
+once, in date order. A change that can be made with Plex running goes into
+`schema/pg_compat_functions.sql` instead, which both run at a start.
 
 ## Applying one
 
@@ -59,37 +60,27 @@ resolved.
 
 ## Migrations
 
-### 2026-12-31-icu-root-numeric.sql
+### Run at every start: `pg_compat_functions.sql` (2026-12-31)
 
-`plex.icu_root`, the collation title sorts use, reads a run of digits as a
-number (`und-u-kn`, was `und`), as Plex's own does: "Part 2" before "Part
-10". Stop every Plex on the database first: a session holding a prepared
-title sort keeps the old collation in its plan and may fail until it
-reconnects. No table or index is touched. No order against the shim.
+A change that is safe with Plex running needs no hand: it goes into
+`schema/pg_compat_functions.sql`, which the entrypoints and cluster-plex's
+manager run when Plex starts, and which does nothing to a database that has
+it. Two came that way on 2026-12-31:
 
-Verification, after applying:
+- `plex.icu_root`, the collation title sorts use, reads a run of digits as a
+  number (`und-u-kn`, was `und`), as Plex's own does: "Part 2" before "Part
+  10". The old collation is renamed `icu_root_und` rather than dropped, so a
+  Plex still running on the database, as in a rolling restart, keeps sorting.
+- `accounts.auto_select_subtitle` and `accounts.auto_select_audio` default to
+  0; the default was 1. Plex's own schema declares both `boolean DEFAULT "t"`
+  and reads them as numbers, so on a stock server an account made without the
+  columns has automatic selection off. No account that exists is changed.
+
+Verification:
 
 ```sql
 -- t
 SELECT 'Zz 2' COLLATE plex.icu_root < 'Zz 10';
-```
-
-### 2026-12-31-accounts-auto-select-default.sql
-
-`accounts.auto_select_subtitle` and `accounts.auto_select_audio` default to
-0, as a fresh `plex_schema.sql` now declares them; the default was 1.
-Plex's own schema declares both `boolean DEFAULT "t"` and reads them as
-numbers, so on a stock server an account made without the columns has
-automatic selection off; here such an account had it on, and with no
-language set for it a subtitle was picked for every film that has one.
-
-Only the defaults change. No row is touched: an account that exists keeps
-what it holds. Plex may be running (`ALTER COLUMN ... SET DEFAULT` changes
-the catalog only). No order against the shim.
-
-Verification, after applying:
-
-```sql
 -- two rows, each with column_default 0
 SELECT column_name, column_default FROM information_schema.columns
  WHERE table_schema = 'plex' AND table_name = 'accounts'

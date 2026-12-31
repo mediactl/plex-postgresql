@@ -239,3 +239,52 @@ BEGIN
     END IF;
 END
 $levenshtein$;
+
+-- Titles that differ in a number sort by the number (2026-12-31): Plex's
+-- icu_root reads a run of digits as one, and plex.icu_root was made without
+-- that, so "Part 10" came before "Part 2". A database made before then has it
+-- replaced here, at the next start.
+--
+-- The old one is renamed, not dropped. Another Plex may be running on this
+-- database, as in a rolling restart, and a statement it has prepared holds
+-- the collation by its oid: with that gone it fails until the session
+-- reconnects; with a new name it sorts as it did. icu_root_und is left
+-- behind, and nothing names it.
+DO $icu_root_numeric$
+DECLARE
+    locale text;
+BEGIN
+    -- The locale's column is colliculocale from PostgreSQL 15, colllocale
+    -- from 17, and collcollate before both.
+    SELECT coalesce(to_jsonb(c) ->> 'colllocale', to_jsonb(c) ->> 'colliculocale', to_jsonb(c) ->> 'collcollate')
+      INTO locale
+      FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace
+     WHERE n.nspname = 'plex' AND c.collname = 'icu_root' AND c.collprovider = 'i';
+    IF locale = 'und' THEN
+        PERFORM set_config('lock_timeout', '10s', true);
+        DROP COLLATION IF EXISTS plex.icu_root_und;
+        ALTER COLLATION plex.icu_root RENAME TO icu_root_und;
+        CREATE COLLATION plex.icu_root (provider = icu, locale = 'und-u-kn');
+    END IF;
+END
+$icu_root_numeric$;
+
+-- An account Plex makes without saying so picks no audio or subtitle track by
+-- itself (2026-12-31). Plex declares both columns DEFAULT "t" and reads them
+-- as numbers, where "t" is 0; the default here was 1, which is on. No account
+-- that exists is changed.
+DO $auto_select_default$
+DECLARE
+    col name;
+BEGIN
+    FOR col IN
+        SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'plex' AND table_name = 'accounts'
+           AND column_name IN ('auto_select_subtitle', 'auto_select_audio')
+           AND column_default = '1'
+    LOOP
+        PERFORM set_config('lock_timeout', '10s', true);
+        EXECUTE format('ALTER TABLE plex.accounts ALTER COLUMN %I SET DEFAULT 0', col);
+    END LOOP;
+END
+$auto_select_default$;
