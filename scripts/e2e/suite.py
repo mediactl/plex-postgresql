@@ -65,7 +65,7 @@ class Ctx:
     def allow(self, pattern, why):
         """An error a check provokes on purpose and that may be logged long
         after it, by a pattern over a PostgreSQL error's message and
-        statement and over a line of the shim's log."""
+        statement and over a line of the shim's log or of Plex's."""
         if (pattern, why) not in self.pg_allow:
             self.pg_allow.append((pattern, why))
             self.save()
@@ -141,6 +141,11 @@ class _Window:
 
 def titles(items):
     return [i.get("title") for i in items]
+
+
+def release(ctx):
+    """The server's release as numbers: (1, 43, 6, 11212)."""
+    return tuple(int(n) for n in ctx.plex.get("/identity")["version"].split("-")[0].split("."))
 
 
 # ================================================================ boot
@@ -299,6 +304,19 @@ def scan_analysis(ctx):
         if "srt" in kinds:
             sub = [s for s in streams if s["streamType"] == 3][0]
             expect(sub.get("key") or sub.get("file"), "the subtitle beside %s is not a file of its own: %s" % (title, sub))
+    if release(ctx) >= (1, 43, 6):
+        # 1.43.6 reads an AAC stream's profile, and its migration 202611021200
+        # sends what an older release analysed back for analysis. A film that
+        # has none yet is analysed here, as a client's "Analyze" asks.
+        def unprofiled():
+            return [m for m in ms for s in ctx.plex.items("/library/metadata/%s" % m["ratingKey"])[0]["Media"][0]["Part"][0].get("Stream", [])
+                    if s["streamType"] == 2 and s.get("codec") == "aac" and not s.get("profile")]
+        for m in unprofiled():
+            ctx.plex.ok("PUT", "/library/metadata/%s/analyze" % m["ratingKey"])
+        try:
+            until(lambda: not unprofiled(), limit=300, every=5, what="every AAC stream given its profile")
+        except AssertionError:
+            raise AssertionError("AAC streams with no profile after analysis on %s: %s" % (ctx.plex.get("/identity")["version"], sorted(set(titles(unprofiled())))))
 
 
 @check("scan", "jobs", ref=".59")
@@ -379,7 +397,10 @@ def scan_photos(ctx):
     """A photo library: its albums, its photos dated by their files, the
     timeline that clusters them by date, and a photo found by its title."""
     if PHOTOS not in ctx.sections():
-        ctx.plex.ok("POST", "/library/sections?" + q(name=PHOTOS, type="photo", agent="com.plexapp.agents.none", scanner="Plex Photo Scanner",
+        # the agent the server offers for photos: 1.43.6 takes no legacy agent (com.plexapp.agents.none) unless AllowLegacyAgents is on
+        agents = [a["identifier"] for a in ctx.plex.get("/system/agents?mediaType=13").get("Agent", [])]
+        expect(agents, "the server offers no agent for a photo library")
+        ctx.plex.ok("POST", "/library/sections?" + q(name=PHOTOS, type="photo", agent=agents[0], scanner="Plex Photo Scanner",
                                                      language="xn", location="/media/photos"), statuses=(200, 201))
         time.sleep(3)
     ctx.plex.wait_idle("the photo scan", 600)
@@ -395,6 +416,60 @@ def scan_photos(ctx):
     eq(sorted(titles(ctx.plex.items(album["key"]))), ["Fifth Element", "Fourth Wall"], "an album's photos")
     hubs = [h.get("title") for h in ctx.plex.get("/hubs/sections/%s" % k).get("Hub", [])]
     expect(any("Recently Added" in (h or "") for h in hubs), "the library's hubs: %s" % hubs)
+
+
+@check("scan", "album-cover")
+def scan_album_cover(ctx):
+    """A photo album has a cover, one of its photos, chosen when its library
+    is scanned. Plex finds an album's photos with the one statement it begins
+    with WITH (a recursive walk from the album down), which the shim left to
+    the shadow database, where the walk finds nothing."""
+    k = ctx.key(PHOTOS)
+
+    def covered():
+        albums = ctx.plex.items("/library/sections/%s/all" % k)
+        return albums if albums and all(a.get("thumb") and a.get("art") for a in albums) else None
+    if not covered():
+        # an album scanned by a build that found no photos is given its cover by the next scan
+        ctx.plex.ok("GET", "/library/sections/%s/refresh" % k)
+        time.sleep(3)
+        ctx.plex.wait_idle("the photo scan", 300)
+    try:
+        albums = until(covered, limit=120, every=5, what="every album given a cover")
+    except AssertionError:
+        raise AssertionError("albums with no cover: %s" % [a["title"] for a in ctx.plex.items("/library/sections/%s/all" % k) if not a.get("thumb")])
+    for a in albums:
+        status, body = ctx.plex.call("GET", a["thumb"], raw=True)
+        expect(status == 200 and body[:2] == b"\xff\xd8", "the cover of %s is no JPEG: %s, %d bytes" % (a["title"], status, len(body)))
+
+
+@check("scan", "photo-add-remove")
+def scan_photo_add_remove(ctx):
+    """A photo that appears is scanned in, dated and given its place on the
+    timeline; one that goes away leaves the library and the timeline. The
+    timeline's clusters are rows Plex makes, updates and deletes with
+    statements it builds as it runs from 1.43.6, where 1.43.5 held them
+    whole."""
+    k = ctx.key(PHOTOS)
+    path = fixtures.photo_path(ctx.media, "Album Two", "Sixth Sense")
+    listed = [t for _, t, day in sorted(fixtures.PHOTOS, key=lambda x: x[2], reverse=True)]
+    shutil.copy(fixtures.photo_path(ctx.media, "Album Two", "Fifth Element"), path)
+    try:
+        fixtures.photo(path, "2024-06-15", 0)  # dated, as the others are, by the file's time
+        ctx.plex.ok("GET", "/library/sections/%s/refresh" % k)
+        until(lambda: [p.get("originallyAvailableAt") for p in photos(ctx, "&title=sixth")] == ["2024-06-15"] or None,
+              limit=180, every=3, what="the new photo scanned and dated")
+        until(lambda: titles(photos(ctx, "&clusterZoomLevel=1")) == ["Sixth Sense"] + listed or None,
+              limit=120, every=3, what="the new photo first on the timeline")
+    finally:
+        os.remove(path)
+    ctx.plex.ok("GET", "/library/sections/%s/refresh" % k)
+    time.sleep(3)
+    ctx.plex.wait_idle("the photo scan after a delete", 180)
+    ctx.plex.ok("PUT", "/library/sections/%s/emptyTrash" % k)
+    until(lambda: "Sixth Sense" not in titles(photos(ctx)) or None, limit=120, every=3, what="the removed photo gone")
+    until(lambda: titles(photos(ctx, "&clusterZoomLevel=1")) == listed or None, limit=120, every=3, what="the timeline as it was")
+    eq(sorted(titles(ctx.plex.items("/library/sections/%s/all" % k))), sorted({a for a, _, _ in fixtures.PHOTOS}), "the albums after it")
 
 
 @check("scan", "rescan")
@@ -463,6 +538,7 @@ SECTION_ROUTES = [
     "/recentlyAdded", "/recentlyViewed", "/onDeck", "/newest", "/unwatched", "/firstCharacter", "/firstCharacter?type=%(t)d", "/firstCharacter/A",
     "/genre", "/year", "/decade", "/contentRating", "/collection", "/collections", "/collections?includeCollections=1", "/director", "/actor",
     "/country", "/studio", "/resolution", "/rating", "/filters", "/sorts", "/prefs", "/filterTypes", "/categories", "/cluster?type=%(t)d",
+    "/audioLanguage", "/subtitleLanguage", "/audioLanguage?type=%(t)d", "/subtitleLanguage?type=%(t)d",
     "/common?type=%(t)d", "/search?type=%(t)d&query=the", "/albums", "/byFolder", "/folder", "/all?type=18", "/all?type=15", "/all?type=42",
     "/computePath?type=%(t)d", "/agents",
 ]
@@ -595,6 +671,14 @@ def browse_filters(ctx):
     eq(got("resolution=720"), ["The Zebra Crossing"], "720p")
     eq(got("audioLanguage=ja"), ["Beta Station"], "with Japanese audio")
     eq(got("subtitleLanguage=en"), ["Alpha Dawn", "Gamma Ray"], "with English subtitles")
+    # the languages a library offers to filter by, each once, and each one's own key selects its films
+    listed = {kind: ctx.plex.get("/library/sections/%s/%s?type=1" % (ctx.key(MOVIES), kind)).get("Directory", [])
+              for kind in ("audioLanguage", "subtitleLanguage")}
+    eq(sorted(titles(listed["audioLanguage"])), ["English", "日本語"], "audio languages listed")
+    eq(titles(listed["subtitleLanguage"]), ["English"], "subtitle languages listed")
+    japanese = next(d for d in listed["audioLanguage"] if d["title"] == "日本語")
+    eq(got("audioLanguage=%s" % japanese["key"]), ["Beta Station"], "with the listed Japanese audio (%s)" % japanese["key"])
+    eq(got("subtitleLanguage=%s" % listed["subtitleLanguage"][0]["key"]), ["Alpha Dawn", "Gamma Ray"], "with the listed English subtitles")
     eq(got("push=1&year=2019&or=1&year=1999&pop=1"), [t for t in order if year[t] in (2019, 1999)], "2019 or 1999")
     eq(got("unmatched=1"), [], "unmatched")
     eq(len(ctx.plex.items("/library/sections/%s/all?type=4&episode.unwatched=1" % ctx.key(TV))) <= EPISODES, True, "unwatched episodes")
@@ -1194,11 +1278,15 @@ def same(got, want, what):
 
 
 def settle(ctx):
-    """Waits out the moment one airing ends and the next begins, where "on
-    now" is two answers."""
+    """Waits out the end of an hour of the guide. At the moment one airing
+    ends and the next begins "on now" is two answers, and the What's On Now
+    hub lists nothing in an airing's last minute: stock 1.43.5 and 1.43.6
+    both emptied it 58 s before the hour and filled it on the hour."""
     into = (time.time() - fixtures.tuner_start(ctx.tuner)) % 3600
-    if into > 3585 or into < 5:
-        time.sleep(20)
+    if into > 3600 - 75:
+        time.sleep(3600 - into + 8)
+    elif into < 8:
+        time.sleep(8 - into)
 
 
 @check("livetv", "dvr", ref=".35 .45", critical="group")
@@ -1463,7 +1551,22 @@ def snapshot(ctx):
         snap["guide shows"] = sorted(titles(ctx.plex.items("/" + d["epgIdentifier"] + "/sections/2/all?type=2")))
     if not ctx.stock:
         snap["migrations"] = sorted(r[0] for r in rig.pg_admin("select version from plex.schema_migrations"))
+        snap["aac unprofiled"] = aac_unprofiled()
     return json.loads(json.dumps(snap))
+
+
+# What the upgrade is meant to change, and upgrade.migrations reads.
+NOT_KEPT = ("migrations", "aac unprofiled")
+
+
+def aac_unprofiled():
+    """The analysed items with an AAC stream that has no profile: what
+    1.43.6's migration 202611021200 sends back for analysis, counted with the
+    predicate PostgreSQL received from it."""
+    return int(rig.pg_scalar(
+        "select count(*) from plex.media_items where media_analysis_version > 0 and id in ("
+        "select distinct media_item_id from plex.media_streams where stream_type_id = 2 and codec = 'aac' and "
+        "coalesce(case when json_valid(extra_data) then extra_data::text::jsonb ->> 'ma:profile' end, '') = '')"))
 
 
 def differences(was, now):
@@ -1482,8 +1585,9 @@ def upgrade_kept(ctx):
     if ctx.before is None:
         raise Skip("not an upgrade (run.py all --from IMAGE)")
     was, now = dict(ctx.before), snapshot(ctx)
-    was.pop("migrations", None)
-    now.pop("migrations", None)
+    for k in NOT_KEPT:
+        was.pop(k, None)
+        now.pop(k, None)
     changed = differences(was, now)
     expect(not changed, "%d things changed over the upgrade: %s" % (len(changed), "; ".join(changed)))
 
@@ -1503,6 +1607,12 @@ def upgrade_migrations(ctx):
     if dvr(ctx):
         guide = {r[0] for r in rig.pg_admin("select version from %s.schema_migrations" % guide_schema(ctx))}
         eq(sorted(set(added) - guide), [], "migrations the library recorded and the guide's schema did not")
+    if "202611021200" in added:
+        # 1.43.6: every analysed item whose AAC stream has no profile is marked
+        # not analysed. The old server has to have left some, or this says nothing.
+        expect(ctx.before.get("aac unprofiled", 0) > 0, "the old server left no analysed item with an AAC stream and no profile: "
+               "migration 202611021200 had nothing to do here")
+        eq(aac_unprofiled(), 0, "analysed items with an AAC stream and no profile, of %d before the migration" % ctx.before["aac unprofiled"])
 
 
 # ================================================================ butler
@@ -1561,6 +1671,22 @@ def need_libraries(ctx):
 
 def answering(ctx, paths):
     return all(ctx.plex.call("GET", p)[0] == 200 for p in paths)
+
+
+def burst(ctx, paths, clients=16):
+    """Every path from each of `clients` at once, which between them reach
+    more of the pool's connections than one client does; returns how many
+    answers were not a 200, and how many there were."""
+    bad = []
+
+    def client():
+        bad.extend(p for p in paths if ctx.plex.call("GET", p)[0] != 200)
+    threads = [threading.Thread(target=client) for _ in range(clients)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return len(bad), clients * len(paths)
 
 
 def everyday(ctx):
@@ -1673,7 +1799,10 @@ def resilience_guide_writer(ctx):
 
 
 GONE = (r"server closed the connection unexpectedly|terminating connection due to administrator command|no connection to the server|"
-        r"connection to server .* failed|Connection refused|the database system is (starting up|shutting down)|PG conn error, retry|retry succeeded")
+        r"connection to server .* failed|Connection refused|the database system is (starting up|shutting down)|PG conn error, retry|retry succeeded|"
+        # A transaction that was open on a session the check ended is rolled
+        # back, and the shim refuses the rest of it until Plex ends it.
+        r"went with its connection|the transaction was lost with its PostgreSQL connection")
 
 
 @check("resilience", "postgres-restart", ref=".31 .61", needs=("pg",))
@@ -1689,12 +1818,18 @@ def resilience_postgres_restart(ctx):
     ctx.allow(GONE, "resilience.postgres-restart ends every session")
     with ctx.induce("PostgreSQL restarted"):
         rig.pg_restart()
+        # PostgreSQL answers again: what the first requests get is resilience.reconnect's to judge
+        ctx.keep["reconnect"] = burst(ctx, paths)
         streak = [0]
 
         def healed():
             streak[0] = streak[0] + 1 if answering(ctx, paths) else 0
             return streak[0] >= 3
         until(healed, limit=300, every=2, what="every route answering three times running after PostgreSQL came back")
+        # A connection of the pool finds its session gone when it is next
+        # used, and one client uses few of them: many at once use the rest
+        # here, not in a later check.
+        until(lambda: burst(ctx, paths)[0] == 0, limit=300, every=1, what="sixteen clients at once all answered after PostgreSQL came back")
     eq(titles(ctx.movies()), fixtures.MOVIES_BY_TITLE_SORT, "the library after it")
     m = ctx.movie("Gamma Ray")
     ctx.plex.ok("PUT", "/:/rate?" + q(identifier=LIB, key=m["ratingKey"], rating=6))
@@ -1705,6 +1840,20 @@ def resilience_postgres_restart(ctx):
         got, n = whole_grid(ctx)
         same(live(got, at), live(scheduled(ctx), at), "the guide after it")
     expect(abs(rig.pms_started() - started) < 10, "the server process was started again")
+
+
+@check("resilience", "reconnect", needs=("pg",),
+       gap="the first request on each pooled connection after PostgreSQL has come back is answered 500: the shim finds the session gone "
+           "while it steps the statement (CONNECTION_BAD in STEP READ), reports that and opens another connection for the next request, "
+           "where a read outside a transaction could be run again on the new one. cluster-plex's probe restarts a Plex that answers 500")
+def resilience_reconnect(ctx):
+    """PostgreSQL restarted and answering again: no request after that is
+    refused. Counted by resilience.postgres-restart, on its first requests
+    once PostgreSQL took connections again, sixteen clients at once."""
+    if "reconnect" not in ctx.keep:
+        raise Skip("needs resilience.postgres-restart, in the same invocation")
+    bad, of = ctx.keep["reconnect"]
+    expect(bad == 0, "%d of the first %d requests after PostgreSQL came back were not answered" % (bad, of))
 
 
 @check("resilience", "password", ref=".64", needs=("pg",))
@@ -1728,10 +1877,215 @@ def resilience_password(ctx):
                 streak[0] = streak[0] + 1 if answering(ctx, paths) else 0
                 return streak[0] >= 3
             until(healed, limit=300, every=2, what="every route answering three times running on the new password")
+            until(lambda: burst(ctx, paths)[0] == 0, limit=300, every=1, what="sixteen clients at once all answered on the new password")
         opened = int(rig.pg_scalar("select count(*) from pg_stat_activity where usename = 'plex' and backend_start > to_timestamp(%f)" % t0))
         expect(opened > 0, "no session was opened with the new password")
         eq(titles(ctx.movies()), fixtures.MOVIES_BY_TITLE_SORT, "the library on the new password")
     expect(abs(rig.pms_started() - started) < 10, "the server process was started again")
+
+
+@check("resilience", "postgres-outage", ref=".31 .61", needs=("pg",))
+def resilience_postgres_outage(ctx):
+    """PostgreSQL gone for a minute under requests, as at a failover that
+    takes its time: a request in that minute is refused or waits, and is
+    never answered as if the library or the guide were empty; the server is
+    not restarted, and answers every route again once PostgreSQL is back,
+    the guide's with what the guide held.
+
+    A statement the server prepared before the outage and steps in it finds
+    no connection to be had. The shim stepped it in SQLite, on the shadow:
+    no rows, as a 200, and at the second such step a loop with no end, so
+    the server answered nothing more (2026-12-31). What becomes of the
+    guide's own connection is resilience.guide-connection's: a request for
+    the guide in this minute fails on the library before it reaches it."""
+    need_libraries(ctx)
+    started = rig.pms_started()
+    paths = everyday(ctx)
+    d = dvr(ctx)
+    grid = "/%s/grid?type=4&sort=beginsAt" % d["epgIdentifier"] if d else None
+    films = "/library/sections/%s/all?type=1&sort=titleSort" % ctx.key(MOVIES)
+    lists = [(films, len(fixtures.MOVIES_BY_TITLE_SORT)),
+             ("/library/sections", len(ctx.plex.get("/library/sections").get("Directory", [])))]
+    if grid:
+        lists.append((grid, len(ctx.plex.get(grid).get("Metadata", []))))
+        expect(lists[-1][1] > 0, "the guide lists nothing before the outage")
+    ctx.allow(GONE, "resilience.postgres-outage ends every session")
+    ctx.allow(r"no PostgreSQL connection available|could not translate host name|Pool: .*(failed|reconnect|no connection)|retries exhausted|"
+              r"fresh connection also failed|PQreset failed|reconnection failed|PostgreSQL session for .* not made",
+              "resilience.postgres-outage leaves no connection to be had")
+    emptied, answered = [], [0]
+
+    def listed(container):
+        return len(container.get("Metadata", container.get("Directory", [])))
+
+    def ask():
+        """The library's lists and the guide's, as a client that gives up
+        after ten seconds."""
+        for path, want in lists:
+            status, parsed, _ = ctx.plex.call("GET", path, timeout=10)
+            if status == 200:
+                answered[0] += 1
+                if listed(mc(parsed)) != want:
+                    emptied.append("%s listed %d of %d" % (path, listed(mc(parsed)), want))
+    with ctx.induce("PostgreSQL stopped for a minute"):
+        rig.pg_stop()
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            clients = [threading.Thread(target=ask) for _ in range(4)]
+            for c in clients:
+                c.start()
+            for c in clients:
+                c.join()
+            time.sleep(1)
+        rig.pg_start()
+        streak = [0]
+
+        def healed():
+            streak[0] = streak[0] + 1 if answering(ctx, paths) else 0
+            return streak[0] >= 3
+        until(healed, limit=420, every=2, what="every route answering three times running after a minute without PostgreSQL")
+        until(lambda: burst(ctx, paths)[0] == 0, limit=300, every=1, what="sixteen clients at once all answered after a minute without PostgreSQL")
+    expect(not emptied, "%d of the %d answers given without PostgreSQL were short: %s" % (len(emptied), answered[0], "; ".join(emptied[:4])))
+    eq(titles(ctx.movies()), fixtures.MOVIES_BY_TITLE_SORT, "the library after it")
+    for path, want in lists:
+        eq(listed(ctx.plex.get(path)), want, "%s after it" % path)
+    expect(abs(rig.pms_started() - started) < 10, "the server process was started again")
+
+
+@check("resilience", "guide-connection", ref=".31 .61", needs=("pg",))
+def resilience_guide_connection(ctx):
+    """A guide's own connection that is lost and cannot be made again at
+    once is made again when PostgreSQL takes connections: the guide answers
+    with what it held, and the server is not restarted.
+
+    The library's statements run on the pool's connections, which the pool
+    makes again. A guide's handle owns its one connection, and when the
+    step that found it gone could not connect either, nothing made it again
+    (until 2026-12-31): the guide answered 500, or from the shadow as a
+    guide with nothing in it, until the server was restarted. Seen after
+    three minutes without PostgreSQL, in which a statement of the server's
+    own reached the guide; a request's does not while the library cannot be
+    read. So here every session is ended, the library's are made again by
+    asking for the library, and the role may not log in while the guide is
+    asked for."""
+    need_libraries(ctx)
+    d = dvr(ctx)
+    if not d:
+        raise Skip("there is no DVR")
+    started = rig.pms_started()
+    grid = "/%s/grid?type=4&sort=beginsAt" % d["epgIdentifier"]
+    films = "/library/sections/%s/all?type=1&sort=titleSort" % ctx.key(MOVIES)
+    want = len(ctx.plex.get(grid).get("Metadata", []))
+    expect(want > 0, "the guide lists nothing before it")
+    ctx.allow(GONE, "resilience.guide-connection ends every session")
+    ctx.allow(r"is not permitted to log in|no PostgreSQL connection available|Pool: .*(failed|reconnect|no connection)|retries exhausted|"
+              r"fresh connection also failed|PQreset failed|reconnection failed|PostgreSQL session for .* not made",
+              "resilience.guide-connection keeps the role from logging in")
+
+    def guide():
+        status, parsed, _ = ctx.plex.call("GET", grid, timeout=60)
+        return status, len(mc(parsed).get("Metadata", []))
+    lost = []
+    with ctx.induce("the guide's sessions ended while the role may not log in"):
+        rig.pg_admin("select count(pg_terminate_backend(pid)) from pg_stat_activity where usename = 'plex'")
+        until(lambda: burst(ctx, [films, "/library/sections"])[0] == 0, limit=300, every=1,
+              what="sixteen clients at once all answered by the library after its sessions were ended")
+        rig.pg_admin("alter role plex nologin", db="postgres")
+        try:
+            for _ in range(6):
+                answer = guide()
+                if answer != (200, want) and ctx.plex.call("GET", films, timeout=60)[0] == 200:
+                    lost.append(answer)
+        finally:
+            rig.pg_admin("alter role plex login", db="postgres")
+        back = [None]
+
+        def answers():
+            back[0] = guide()
+            return back[0] == (200, want)
+        try:
+            until(lambda: answers() and answers() and answers(), limit=180, every=2,
+                  what="the guide listing its %d programmes three times running once the role could log in again" % want)
+        except AssertionError as e:
+            # What the checks after this one need, on a shim that fails it.
+            restart_pms(ctx)
+            raise AssertionError("%s; it answered %s, and the server was restarted to bring it back" % (e, back[0]))
+        paths = everyday(ctx)
+        until(lambda: burst(ctx, paths)[0] == 0, limit=300, every=1, what="sixteen clients at once all answered after it")
+    if not lost:
+        raise Skip("the guide answered with the role kept from logging in: its connection was not among those ended")
+    expect(abs(rig.pms_started() - started) < 10, "the server process was started again")
+
+
+KILL_OPEN_TRANSACTIONS = """
+create temp table killed(n int);
+do $$
+declare
+  n int := 0;
+  k int;
+  ends timestamptz := clock_timestamp() + interval '%d seconds';
+begin
+  while clock_timestamp() < ends loop
+    perform pg_stat_clear_snapshot();
+    select count(pg_terminate_backend(pid)) into k from pg_stat_activity where usename = 'plex' and state = 'idle in transaction';
+    n := n + k;
+    perform pg_sleep(0.001);
+  end loop;
+  insert into killed values (n);
+end $$;
+select n from killed;
+"""
+
+
+@check("resilience", "lost-transaction", ref=".31", needs=("pg",))
+def resilience_lost_transaction(ctx):
+    """A transaction whose session ends under it is rolled back whole: what
+    Plex wrote in it before and what it goes on to write are both gone, the
+    request is refused, and the next one is answered.
+
+    The shim made the connection again and carried on (until 2026-12-31):
+    the statements after the loss ran one by one in autocommit and the
+    COMMIT was a no-op answered as done, so what came before the loss was
+    gone, what came after was kept, and Plex was told all of it was
+    committed. Asked with a library made and removed over and over -- Plex
+    writes its row and its folder's row in one transaction -- while every
+    session found idle inside a transaction is ended: no folder may be left
+    without its library and no library without its folder."""
+    need_libraries(ctx)
+    paths = everyday(ctx)
+    name = "e2e lost transaction"
+    make = "/library/sections?" + q(name=name, type="movie", agent="tv.plex.agents.none", scanner="Plex Movie", language="xn", location="/tmp")
+    halves = ("select (select count(*) from plex.section_locations l where not exists "
+              "(select 1 from plex.library_sections s where s.id = l.library_section_id)), "
+              "(select count(*) from plex.library_sections s where not exists "
+              "(select 1 from plex.section_locations l where l.library_section_id = s.id))")
+
+    def ours():
+        return [d["key"] for d in ctx.plex.get("/library/sections").get("Directory", []) if d.get("title") == name]
+    eq(rig.pg_admin(halves)[0], ["0", "0"], "folders without a library, libraries without a folder, before it")
+    ctx.allow(GONE, "resilience.lost-transaction ends sessions that are inside a transaction")
+    asked = {"made": 0, "refused": 0}
+    killed = []
+    with ctx.induce("sessions inside a transaction ended"):
+        killer = threading.Thread(target=lambda: killed.append(int(rig.pg_admin(KILL_OPEN_TRANSACTIONS % 20)[0][0])))
+        killer.start()
+        while killer.is_alive():
+            status, parsed, _ = ctx.plex.call("POST", make, timeout=60)
+            made = mc(parsed).get("Directory", []) if status in (200, 201) else []
+            asked["made" if made else "refused"] += 1
+            for d in made:
+                ctx.plex.call("DELETE", "/library/sections/%s" % d["key"], timeout=60)
+        killer.join()
+        until(lambda: burst(ctx, paths)[0] == 0, limit=300, every=1, what="sixteen clients at once all answered after it")
+        # What a refused removal left, removed now that nothing ends its sessions.
+        until(lambda: all(ctx.plex.call("DELETE", "/library/sections/%s" % k, timeout=120)[0] == 200 for k in ours()) and not ours(),
+              limit=300, every=2, what="every library this check made removed")
+        ctx.plex.wait_idle("the scans of the libraries it made", 300)
+    if not killed or killed[0] == 0:
+        raise Skip("no session was found inside a transaction in twenty seconds of making and removing a library")
+    eq(rig.pg_admin(halves)[0], ["0", "0"],
+       "folders without a library, libraries without a folder, after %d sessions ended inside a transaction (%d libraries made, %d requests refused)"
+       % (killed[0], asked["made"], asked["refused"]))
 
 
 @check("resilience", "idle-park", ref=".61", needs=("pg", "slow"))
@@ -1797,8 +2151,15 @@ def gate_pms_log(ctx):
     left no crash report."""
     left = []
     for line in rig.pms_log().splitlines():
-        if BROKEN_DATABASE.search(line) and not ctx.induced(rig.pms_time(line) or 0):
-            left.append(line[:260])
+        if not BROKEN_DATABASE.search(line) or ctx.induced(rig.pms_time(line) or 0):
+            continue
+        # What a check provoked may be met long after it: a thread of Plex's
+        # own (its statistics, every thirty seconds or so) next uses a
+        # connection whose session the check ended, and the server says here
+        # what the shim says in its log.
+        if any(re.search(p, line) for p, _ in ctx.pg_allow):
+            continue
+        left.append(line[:260])
     expect(not left, "%d lines: %s" % (len(left), " | ".join(left[:5])))
     eq(ctx.crashes + rig.crash_reports(), [], "crash reports")
 

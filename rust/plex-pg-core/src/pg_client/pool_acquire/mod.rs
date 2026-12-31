@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 
@@ -53,6 +54,7 @@ pub(super) fn acquire_on(
 
     remember_library_path(pm, &selected_path);
 
+    let connect_failed = Cell::new(false);
     let ctx = AcquireCtx {
         pm,
         current_thread,
@@ -60,6 +62,7 @@ pub(super) fn acquire_on(
         pool_size: pm.pool_size(),
         db_path,
         exclude_conn,
+        connect_failed: &connect_failed,
     };
 
     // Shrinking is a matter of time, not of demand. On a warm pool every
@@ -94,4 +97,63 @@ pub(super) fn acquire_on(
     }
 
     phase6_retry(&ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg_client::connection_lifecycle::CREATE_ATTEMPTS;
+    use crate::pg_client::SLOT_ERROR;
+    use std::sync::atomic::Ordering;
+
+    /// One round of an acquire with PostgreSQL unreachable: a test process
+    /// has no connection settings, so every connection it tries to make
+    /// fails, as each does against a server that is down.
+    ///
+    /// A round tried one for every empty slot and every slot in error, then
+    /// grew the pool by one, and each of the retries after it did the same:
+    /// "Pool: failed to create connection for slot 12" to slot 33 inside one
+    /// acquire while PostgreSQL restarted (2026-12-31), eleven seconds with
+    /// the name failing to resolve at once, and five seconds an attempt
+    /// against a host that does not answer. The first failure ends the
+    /// round's attempts (upstream 61e037b).
+    #[test]
+    fn a_round_stops_connecting_at_the_first_failure() {
+        let pm = PoolManager::new(8, 64);
+        for i in 5..8 {
+            pm.slots[i].state.store(SLOT_ERROR, Ordering::Relaxed);
+        }
+        let configured = pm.configured_size.load(Ordering::Relaxed);
+        let connect_failed = Cell::new(false);
+        let ctx = AcquireCtx {
+            pm: &pm,
+            current_thread: current_thread_id(),
+            now: 0,
+            pool_size: pm.pool_size(),
+            db_path: c"/data/com.plexapp.plugins.library.db".as_ptr(),
+            exclude_conn: std::ptr::null(),
+            connect_failed: &connect_failed,
+        };
+        CREATE_ATTEMPTS.with(|c| c.set(0));
+        assert!(matches!(
+            phase3_create_empty(&ctx),
+            AcquireDecision::Continue
+        ));
+        assert!(matches!(
+            phase4_reclaim_error(&ctx),
+            AcquireDecision::Continue
+        ));
+        assert!(matches!(phase5_autogrow(&ctx), AcquireDecision::Continue));
+        assert!(connect_failed.get());
+        assert_eq!(
+            CREATE_ATTEMPTS.with(|c| c.get()),
+            1,
+            "connections tried in one round"
+        );
+        assert_eq!(
+            pm.configured_size.load(Ordering::Relaxed),
+            configured,
+            "the pool did not grow"
+        );
+    }
 }

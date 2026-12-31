@@ -215,7 +215,7 @@ def run_checks(ctx, groups=None, out=None):
     blocked = None        # the critical check that failed: nothing after it runs
     blocked_group = {}    # group -> the check that stopped the rest of it
     for chk in ordered():
-        if groups and chk.group not in groups:
+        if groups and chk.group not in groups and chk.id not in groups:
             continue
         # Asked check by check: whether plex.tv answers is a question for the
         # server, which the first check is the one to wait for.

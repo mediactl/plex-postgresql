@@ -37,6 +37,10 @@ pub(super) fn streaming_next_impl(p_stmt: *mut sqlite3_stmt, stmt: *mut PgStmt) 
     }
 
     if unsafe { (*stmt.streaming_conn()).conn.is_null() } {
+        // The session the rows were coming from was closed between two of
+        // them. DONE here, as it was until 2026-12-31, handed Plex a cut-off
+        // list as the whole, the same as the NULL result below.
+        const LOST: &str = "plex-postgresql: the connection went while its rows were being read";
         log_error(&format!(
             "STREAM: conn disappeared before next row, forcing cleanup stmt={:p} sql={:.100} streaming_conn={:p}",
             p_stmt,
@@ -44,15 +48,15 @@ pub(super) fn streaming_next_impl(p_stmt: *mut sqlite3_stmt, stmt: *mut PgStmt) 
             stmt.streaming_conn()
         ));
         unsafe {
-            (*stmt.streaming_conn())
-                .streaming_active
-                .store(0, Ordering::SeqCst);
+            let sc = &mut *stmt.streaming_conn();
+            sc.set_last_error(SQLITE_ERROR, LOST);
+            sc.streaming_active.store(0, Ordering::SeqCst);
         }
         stmt.streaming_mode = 0;
         stmt.set_streaming_conn(std::ptr::null_mut());
         stmt.set_result_conn(std::ptr::null_mut());
         stmt.read_done = 1;
-        return STEP_RESULT_DONE;
+        return STEP_RESULT_ERROR;
     }
 
     if !stmt.result.is_null() {

@@ -14,6 +14,7 @@ Entry point: `docs/translator/README.md`
 - `rewrite/placeholders`
 - `rewrite/groupby`
 - `rewrite/notin`
+- `rewrite/cte`
 - `rewrite/distinct-orderby`
 - `compat/backticks`
 - `compat/aliases`

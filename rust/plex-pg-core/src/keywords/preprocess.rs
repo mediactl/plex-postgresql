@@ -17,6 +17,7 @@ pub(super) fn preprocess_sql(sql: &str) -> String {
     let sql = rewrite_glob(&sql);
     let sql = rewrite_trim_calls(&sql);
     let sql = rewrite_indexed_by(&sql);
+    let sql = crate::cte::rewrite_in_table(&sql);
     let sql = rewrite_index_ddl_identifier_quotes(&sql);
     let sql = rewrite_sqlite_collations(&sql);
     let sql = rewrite_distinct_orderby_projection(&sql);

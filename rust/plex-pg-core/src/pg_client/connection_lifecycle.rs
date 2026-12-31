@@ -1,6 +1,8 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::LazyLock;
+use std::time::Instant;
 
 use crate::db_interpose_conn_utils::{log_error, log_info, PthreadMutexGuard};
 use crate::db_interpose_helpers::cstr_to_str_or_empty;
@@ -103,7 +105,15 @@ pub(super) fn destroy_connection_struct(conn: *mut PgConnection) {
     conn_unref(conn);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The pool connections this thread tried to make.
+    pub(super) static CREATE_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn create_pool_connection(db_path: *const c_char) -> *mut c_void {
+    #[cfg(test)]
+    CREATE_ATTEMPTS.with(|c| c.set(c.get() + 1));
     let cfg = conn_config();
     log_debug_lazy!(
         "create_pool_connection: host='{}' port={} db='{}' user='{}' schema='{}'",
@@ -456,6 +466,212 @@ fn schema_exists(pg_conn: *mut PGconn, schema: &str) -> bool {
         rust_pq_clear(res);
     }
     found
+}
+
+/// What making a handle's own session came to.
+pub(super) enum HandleSession {
+    /// Connected, in the handle's schema, with its session settings.
+    Ready(*mut PGconn),
+    /// PostgreSQL did not answer; the text is libpq's.
+    Unreachable(String),
+    /// A Live TV guide nobody has made a schema for.
+    NoSchema,
+}
+
+/// Connect the session a blobs or guide handle owns: the connection, the
+/// guide's schema looked for, the socket timeout and the session settings,
+/// as `rust_pg_connect` does at the open.
+fn open_handle_session(db_path: &str) -> HandleSession {
+    #[cfg(test)]
+    if let Some(answer) = NEXT_HANDLE_SESSION.with(|next| next.borrow_mut().pop_front()) {
+        HANDLE_SESSION_ATTEMPTS.with(|n| n.set(n.get() + 1));
+        return answer;
+    }
+    let cfg = conn_config();
+    let Ok(conninfo_c) = CString::new(build_conninfo(cfg, false)) else {
+        return HandleSession::Unreachable("the connection string holds a NUL".to_string());
+    };
+    let pg = rust_pq_connectdb(conninfo_c.as_ptr());
+    if rust_pq_status(pg) != CONNECTION_OK {
+        let why = conn_error_string(pg);
+        if !pg.is_null() {
+            rust_pq_finish(pg);
+        }
+        return HandleSession::Unreachable(why);
+    }
+    let (schema, guide) = handle_session(db_path, &cfg.schema);
+    if guide && !schema_exists(pg, &schema) {
+        rust_pq_finish(pg);
+        return HandleSession::NoSchema;
+    }
+    pg_set_socket_timeout(pg);
+    apply_session_settings(pg, &schema, false, guide);
+    HandleSession::Ready(pg)
+}
+
+// What `open_handle_session` answers next on this thread, for the tests: no
+// PostgreSQL is behind them, and a `Ready` they queue carries a pointer
+// nothing may hand to libpq.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NEXT_HANDLE_SESSION: std::cell::RefCell<std::collections::VecDeque<HandleSession>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    pub(crate) static HANDLE_SESSION_ATTEMPTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// How long every handle waits, after a session could not be made, before
+/// one is tried again. A connect to a host that does not answer costs its
+/// `connect_timeout`, and a guide request prepares and steps many statements:
+/// without the wait each of them would pay it.
+pub(super) const REVIVE_INTERVAL_MS: u64 = 1000;
+
+/// The time, on `monotonic_ms`'s clock, before which no handle's session is
+/// attempted; 0 when the last attempt succeeded. The process's, so that one
+/// handle's failure spares the others the same wait for a connect; a test
+/// has its own, since the tests of one binary run side by side.
+#[cfg(not(test))]
+static REVIVE_NOT_BEFORE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static REVIVE_NOT_BEFORE_MS: AtomicU64 = const { AtomicU64::new(0) };
+}
+
+fn revive_not_before() -> u64 {
+    #[cfg(not(test))]
+    return REVIVE_NOT_BEFORE_MS.load(Ordering::Acquire);
+    #[cfg(test)]
+    REVIVE_NOT_BEFORE_MS.with(|at| at.load(Ordering::Acquire))
+}
+
+fn set_revive_not_before(at_ms: u64) {
+    #[cfg(not(test))]
+    REVIVE_NOT_BEFORE_MS.store(at_ms, Ordering::Release);
+    #[cfg(test)]
+    REVIVE_NOT_BEFORE_MS.with(|at| at.store(at_ms, Ordering::Release));
+}
+
+/// Attempts that have failed since one last succeeded, for the log.
+static REVIVE_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// Milliseconds on a clock that only goes forward, never 0.
+fn monotonic_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64 + 1
+}
+
+#[cfg(test)]
+pub(crate) fn reset_revive_for_tests() {
+    set_revive_not_before(0);
+    NEXT_HANDLE_SESSION.with(|next| next.borrow_mut().clear());
+    HANDLE_SESSION_ATTEMPTS.with(|n| n.set(0));
+}
+
+/// Let the next attempt through as if `REVIVE_INTERVAL_MS` had passed.
+#[cfg(test)]
+pub(crate) fn expire_revive_wait_for_tests() {
+    set_revive_not_before(0);
+}
+
+/// Make the session of a blobs or guide handle that has none: one lost
+/// while PostgreSQL was away, or never made because it was away at the open.
+/// True when the handle has a session on return.
+///
+/// The library's statements run on pool slots, and the pool makes a slot's
+/// connection again at the next acquire. A blobs or guide handle owns its
+/// one connection, and until 2026-12-31 nothing made that one again: the
+/// step and exec paths try a `PQreset` and a fresh connect when they find
+/// it bad, and when both fail -- PostgreSQL is still away -- they close it
+/// and clear `is_pg_active`, after which `rust_pg_find_connection` answered
+/// null for the handle for the life of the process. On a rig, after three
+/// minutes without PostgreSQL, the library answered again and every Live TV
+/// guide route answered 500 until Plex was restarted.
+///
+/// A registered handle that is not the library's is PostgreSQL's with or
+/// without a session (`handle_is_pg_backed`), and this is called at each
+/// lookup that finds it without one. An attempt that fails holds every
+/// handle off for `REVIVE_INTERVAL_MS`; in between, the lookup answers null
+/// and the statement is refused (`refuse_without_pool_connection`,
+/// `step_without_connection`), never run on the shadow.
+///
+/// A guide whose handle was opened while PostgreSQL was away was registered
+/// without the look for its schema that `rust_pg_connect` makes. It is made
+/// here, and a guide with no schema is marked `stays_sqlite`: the SQLite
+/// file it is, from then on.
+pub(super) fn revive_handle_session(conn_ptr: *mut PgConnection) -> bool {
+    if conn_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: conn_ptr is non-null, and a registered handle's struct lives
+    // until the handle is closed, on the thread that is using it now.
+    let conn = unsafe { &mut *conn_ptr };
+    if conn.stays_sqlite.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    if monotonic_ms() < revive_not_before() {
+        return false;
+    }
+
+    let mut conn_guard = unsafe { PthreadMutexGuard::lock(&mut conn.mutex as *mut _) };
+    // Another thread made it, or failed to, while this one waited.
+    if conn.is_pg_active != 0 && !conn.conn.is_null() {
+        unsafe { conn_guard.unlock() };
+        return true;
+    }
+    if monotonic_ms() < revive_not_before() {
+        unsafe { conn_guard.unlock() };
+        return false;
+    }
+
+    // Nothing of the session that went is carried over: its prepared
+    // statements, a stream that was open on it, its transaction.
+    if !conn.conn.is_null() {
+        rust_pq_finish(conn.conn);
+        conn.conn = std::ptr::null_mut();
+    }
+    conn.is_pg_active = 0;
+    rust_stmt_cache_drop(conn_ptr as *mut c_void);
+    conn.streaming_active.store(0, Ordering::Release);
+    super::txn::forget_connection(conn_ptr);
+
+    let path = conn_db_path(conn);
+    let made = match open_handle_session(&path) {
+        HandleSession::Ready(pg) => {
+            conn.conn = pg;
+            conn.is_pg_active = 1;
+            set_revive_not_before(0);
+            let failed = REVIVE_FAILURES.swap(0, Ordering::AcqRel);
+            log_info(&format!(
+                "PostgreSQL session made again for {} ({} attempt(s) failed first)",
+                path, failed
+            ));
+            true
+        }
+        HandleSession::Unreachable(why) => {
+            set_revive_not_before(monotonic_ms() + REVIVE_INTERVAL_MS);
+            let failed = REVIVE_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+            if failed == 1 || failed.is_multiple_of(30) {
+                log_error(&format!(
+                    "PostgreSQL session for {} not made (attempt {}), trying again in {} ms: {}",
+                    path,
+                    failed,
+                    REVIVE_INTERVAL_MS,
+                    why.trim_end()
+                ));
+            }
+            false
+        }
+        HandleSession::NoSchema => {
+            conn.stays_sqlite.store(1, Ordering::Release);
+            log_info(&format!(
+                "Live TV guide {} has no schema in PostgreSQL: it stays SQLite",
+                path
+            ));
+            false
+        }
+    };
+    unsafe { conn_guard.unlock() };
+    made
 }
 
 #[no_mangle]

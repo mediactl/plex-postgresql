@@ -178,6 +178,11 @@ pub(crate) fn exec_via_postgres(
                 }
             }
             conn_guard.unlock();
+            // The connection is back; a transaction that was open on it is
+            // not, and this statement is not run outside it.
+            if let Some(rc) = super::refuse_in_lost_transaction(db, sql, errmsg) {
+                return rc;
+            }
         }
 
         let mut exec_sql = sql;

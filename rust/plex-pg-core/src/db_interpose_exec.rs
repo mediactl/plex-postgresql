@@ -175,6 +175,103 @@ pub extern "C" fn rust_my_sqlite3_exec(
     rc
 }
 
+/// Answer an exec on a PostgreSQL-backed handle that has no connection,
+/// rather than run it on the shadow SQLite. None when the shadow is where
+/// the SQL belongs, or the handle is SQLite's own.
+///
+/// Until 2026-12-31 the exec carried on as for a SQLite handle, as the
+/// prepare did before `refuse_without_pool_connection`: a write ran on the
+/// shadow and was lost, a `BEGIN` or a `COMMIT` was answered there as if
+/// PostgreSQL had heard it.
+///
+/// - Passthrough SQL (the engine's own configuration, `sqlite_master`) and
+///   skipped SQL (PRAGMA, VACUUM) run on the shadow, as with a connection.
+/// - A `ROLLBACK` is SQLITE_OK and reaches nothing: a transaction lives on
+///   the connection its BEGIN went to, and with that gone PostgreSQL has
+///   rolled it back. The shadow never held one.
+/// - Anything else is SQLITE_ERROR with an errmsg.
+///
+/// With `PLEX_PG_TRANSACTIONS=0` transaction control is skipped SQL.
+unsafe fn refuse_without_connection(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    errmsg: *mut *mut c_char,
+) -> Option<c_int> {
+    use crate::pg_client::txn::{self, TxnCmd};
+
+    if !crate::pg_client::handle_is_pg_backed(db) {
+        return None;
+    }
+    let sql_str = crate::db_interpose_helpers::cstr_to_str_or_empty(sql);
+    if crate::pg_config::is_sqlite_passthrough_str(sql_str) {
+        return None;
+    }
+    let control = if txn::enabled() {
+        txn::classify_sql(sql_str)
+    } else {
+        None
+    };
+    match control {
+        Some(TxnCmd::Rollback) | Some(TxnCmd::RollbackTo(_)) => return Some(SQLITE_OK),
+        Some(_) => {}
+        None => {
+            if crate::pg_config::pg_config_should_skip_sql(sql) != 0 {
+                return None;
+            }
+        }
+    }
+    let msg = crate::db_interpose_step::NO_CONNECTION_MSG;
+    log_error(&format!(
+        "EXEC: {} -- refusing rather than the shadow: {}",
+        msg,
+        cstr_prefix(sql, 200, "NULL")
+    ));
+    let handle_conn = crate::pg_client::rust_pg_find_handle_connection(db);
+    if !handle_conn.is_null() {
+        (&mut *handle_conn).set_last_error(SQLITE_ERROR, msg);
+    }
+    pg_path::set_errmsg_out(errmsg, msg);
+    Some(SQLITE_ERROR)
+}
+
+/// Answer an exec on a handle whose transaction went with its connection
+/// (`pg_client::txn::is_lost`), without sending it: the transaction's own
+/// control statements as `answer_lost` says, anything else PostgreSQL would
+/// answer as an error. None when the handle has lost no transaction, or the
+/// SQL is the shadow's.
+pub(crate) unsafe fn refuse_in_lost_transaction(
+    db: *mut sqlite3,
+    sql: *const c_char,
+    errmsg: *mut *mut c_char,
+) -> Option<c_int> {
+    use crate::pg_client::txn;
+
+    if !txn::is_lost(db) {
+        return None;
+    }
+    let sql_str = crate::db_interpose_helpers::cstr_to_str_or_empty(sql);
+    if crate::pg_config::is_sqlite_passthrough_str(sql_str) {
+        return None;
+    }
+    let answer = match txn::classify_sql(sql_str) {
+        Some(cmd) => txn::answer_lost(db, &cmd)?,
+        None if crate::pg_config::pg_config_should_skip_sql(sql) != 0 => return None,
+        None => Err(txn::LOST_MSG.to_string()),
+    };
+    Some(match answer {
+        Ok(()) => SQLITE_OK,
+        Err(msg) => {
+            log_error(&format!("EXEC: {}: {}", msg, cstr_prefix(sql, 200, "NULL")));
+            let handle_conn = crate::pg_client::rust_pg_find_handle_connection(db);
+            if !handle_conn.is_null() {
+                (&mut *handle_conn).set_last_error(SQLITE_ERROR, &msg);
+            }
+            pg_path::set_errmsg_out(errmsg, &msg);
+            SQLITE_ERROR
+        }
+    })
+}
+
 fn rust_my_sqlite3_exec_impl(
     db: *mut sqlite3,
     sql: *const c_char,
@@ -185,6 +282,10 @@ fn rust_my_sqlite3_exec_impl(
     if sql.is_null() {
         log_error("exec called with NULL SQL");
         return orig_exec(db, sql, callback, arg, errmsg);
+    }
+
+    if let Some(rc) = unsafe { refuse_in_lost_transaction(db, sql, errmsg) } {
+        return rc;
     }
 
     // Inside a transaction the handle's statements all go to the connection
@@ -214,6 +315,10 @@ fn rust_my_sqlite3_exec_impl(
             trace_exec_skipped_select(b"pg_route\0".as_ptr() as *const c_char, db, pg_conn, sql);
         }
         return exec_via_postgres(pg_conn, db, sql, callback, arg, errmsg);
+    }
+
+    if let Some(rc) = unsafe { refuse_without_connection(db, sql, errmsg) } {
+        return rc;
     }
 
     // For non-PG databases (e.g. :memory:), icu_load_collation may fail because
@@ -276,6 +381,124 @@ mod tests {
         let negative = CString::new("-9").unwrap();
         assert_eq!(parse_positive_returning_rowid(zero.as_ptr()), None);
         assert_eq!(parse_positive_returning_rowid(negative.as_ptr()), None);
+    }
+
+    /// An exec on a handle PostgreSQL answers, with no connection to be had,
+    /// ran on the shadow SQLite: the write was lost, and a BEGIN or a COMMIT
+    /// was answered there as if PostgreSQL had heard it.
+    #[test]
+    fn an_exec_with_no_connection_is_refused_and_not_run_on_the_shadow() {
+        use crate::ffi_types::{conn_ref, conn_unref, sqlite3, PgConnection};
+        use std::ffi::CStr;
+
+        let _guard = crate::test_utils::env_lock().lock().unwrap();
+        let prev = std::env::var("PLEX_PG_TRANSACTIONS").ok();
+        std::env::remove_var("PLEX_PG_TRANSACTIONS");
+        crate::pg_client::txn::reset_enabled_for_tests();
+
+        let handle =
+            unsafe { libc::calloc(1, std::mem::size_of::<PgConnection>()) as *mut PgConnection };
+        conn_ref(handle);
+        let db = 0x7b5e_0003usize as *mut sqlite3;
+        unsafe {
+            let h = &mut *handle;
+            for (i, b) in b"/x/com.plexapp.plugins.library.db".iter().enumerate() {
+                h.db_path[i] = *b as std::os::raw::c_char;
+            }
+            h.is_pg_active = 1;
+            h.shadow_db = db;
+        }
+        crate::pg_client::rust_pg_register_connection(handle);
+        let answer = |sql: &str| {
+            let sql = CString::new(sql).unwrap();
+            unsafe { super::refuse_without_connection(db, sql.as_ptr(), std::ptr::null_mut()) }
+        };
+
+        for sql in [
+            "UPDATE metadata_items SET title = 'x' WHERE id = 1",
+            "SELECT count(*) FROM metadata_items",
+            "BEGIN",
+            "BEGIN IMMEDIATE",
+            "COMMIT",
+            "SAVEPOINT a",
+            "CREATE TABLE t (id integer)",
+        ] {
+            assert_eq!(answer(sql), Some(super::SQLITE_ERROR), "{sql}");
+        }
+        unsafe {
+            let h = &*handle;
+            assert_eq!(h.last_error_code, super::SQLITE_ERROR);
+            assert_eq!(
+                CStr::from_ptr(h.last_error.as_ptr()).to_str().unwrap(),
+                crate::db_interpose_step::NO_CONNECTION_MSG
+            );
+        }
+        // Nothing is open without the connection it was opened on.
+        for sql in ["ROLLBACK", "rollback transaction", "ROLLBACK TO a"] {
+            assert_eq!(answer(sql), Some(super::SQLITE_OK), "{sql}");
+        }
+        // What belongs to the shadow still goes there.
+        for sql in ["PRAGMA foreign_keys", "SELECT name FROM sqlite_master"] {
+            assert_eq!(answer(sql), None, "{sql}");
+        }
+        // And a handle that is SQLite's own is left alone.
+        crate::pg_client::rust_pg_unregister_connection(handle);
+        assert_eq!(
+            answer("UPDATE metadata_items SET title = 'x' WHERE id = 1"),
+            None
+        );
+        assert!(conn_unref(handle));
+
+        if let Some(v) = prev {
+            std::env::set_var("PLEX_PG_TRANSACTIONS", v);
+        }
+        crate::pg_client::txn::reset_enabled_for_tests();
+    }
+
+    /// An exec on a handle whose transaction went with its connection is
+    /// answered without being sent: a write is an error, the COMMIT is an
+    /// error and the end of it, and what belongs to the shadow goes there.
+    #[test]
+    fn an_exec_in_a_lost_transaction_is_refused_until_plex_ends_it() {
+        use crate::ffi_types::{sqlite3, PgConnection};
+        use crate::pg_client::txn;
+
+        let db = 0x7b5e_0004usize as *mut sqlite3;
+        let conn =
+            unsafe { libc::calloc(1, std::mem::size_of::<PgConnection>()) as *mut PgConnection };
+        unsafe { (*conn).is_pg_active = 1 };
+        let answer = |sql: &str| {
+            let sql = CString::new(sql).unwrap();
+            unsafe { super::refuse_in_lost_transaction(db, sql.as_ptr(), std::ptr::null_mut()) }
+        };
+        assert_eq!(
+            answer("DELETE FROM metadata_items WHERE id = 1"),
+            None,
+            "none lost"
+        );
+
+        txn::open_for_tests(conn, db);
+        txn::forget_connection(conn);
+        assert_eq!(
+            answer("DELETE FROM metadata_items WHERE id = 1"),
+            Some(super::SQLITE_ERROR)
+        );
+        assert_eq!(
+            answer("SELECT count(*) FROM metadata_items"),
+            Some(super::SQLITE_ERROR)
+        );
+        assert_eq!(answer("PRAGMA foreign_keys"), None);
+        assert_eq!(answer("SELECT name FROM sqlite_master"), None);
+        assert!(txn::is_lost(db));
+        assert_eq!(answer("COMMIT"), Some(super::SQLITE_ERROR));
+        assert!(!txn::is_lost(db));
+        assert_eq!(answer("DELETE FROM metadata_items WHERE id = 1"), None);
+
+        txn::open_for_tests(conn, db);
+        txn::forget_connection(conn);
+        assert_eq!(answer("ROLLBACK"), Some(super::SQLITE_OK));
+        assert!(!txn::is_lost(db));
+        unsafe { libc::free(conn as *mut libc::c_void) };
     }
 
     /// A held guide write through sqlite3_exec is SQLITE_OK, reports the row

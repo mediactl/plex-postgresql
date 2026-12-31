@@ -147,18 +147,10 @@ fn a_registered_library_handle_is_pg_backed() {
     let db = 0x7a3e_0003usize as *const sqlite3;
     unsafe { (*handle).shadow_db = db as *mut sqlite3 };
     crate::pg_client::rust_pg_register_connection(handle);
-    assert!(crate::pg_client::handle_is_pg_library(db));
+    assert!(crate::pg_client::handle_is_pg_backed(db));
     crate::pg_client::rust_pg_unregister_connection(handle);
-    assert!(!crate::pg_client::handle_is_pg_library(db));
+    assert!(!crate::pg_client::handle_is_pg_backed(db));
     assert!(crate::ffi_types::conn_unref(handle));
-
-    let other = fake_conn("/x/other.db");
-    let db2 = 0x7a3e_0004usize as *const sqlite3;
-    unsafe { (*other).shadow_db = db2 as *mut sqlite3 };
-    crate::pg_client::rust_pg_register_connection(other);
-    assert!(!crate::pg_client::handle_is_pg_library(db2));
-    crate::pg_client::rust_pg_unregister_connection(other);
-    assert!(crate::ffi_types::conn_unref(other));
 }
 
 // Plex polls errcode on its error path. A redirected library handle whose

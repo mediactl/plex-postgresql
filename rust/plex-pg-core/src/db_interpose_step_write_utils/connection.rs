@@ -218,6 +218,16 @@ pub extern "C" fn rust_step_write_prepare_connection(
             } else {
                 log_error("STEP WRITE: PQreset succeeded, connection recovered");
             }
+            // The connection is back and the transaction this write was part
+            // of is not: on the new session it would be committed on its own.
+            if !stmt.shadow_stmt.is_null()
+                && crate::pg_client::txn::is_lost(sqlite3_db_handle(stmt.shadow_stmt))
+            {
+                ec.set_last_error(SQLITE_ERROR, crate::pg_client::txn::LOST_MSG);
+                conn_guard.unlock();
+                _stmt_guard = None; // unlock
+                return STEP_RESULT_ERROR;
+            }
         }
 
         let scope = CString::new("STEP WRITE").unwrap();

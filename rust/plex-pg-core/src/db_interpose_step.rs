@@ -39,6 +39,105 @@ pub(crate) unsafe fn orig_step_for_tests(p_stmt: *mut sqlite3_stmt) -> c_int {
     orig_step(p_stmt)
 }
 
+/// One step without the retries around it, and whether it reported the
+/// connection as the reason it failed, for other modules' tests.
+#[cfg(test)]
+pub(crate) unsafe fn step_once_for_tests(p_stmt: *mut sqlite3_stmt) -> (c_int, bool) {
+    let rc = my_sqlite3_step_impl(p_stmt);
+    (rc, retry::take_conn_error_for_tests())
+}
+
+/// What a step refused for want of a connection leaves as the handle's error.
+pub(crate) const NO_CONNECTION_MSG: &str = "plex-postgresql: no PostgreSQL connection available";
+
+/// The step of a statement PostgreSQL answers, with no connection to run it
+/// on: PostgreSQL is down, or the pool had none to give. It is refused.
+///
+/// The step used to carry on to real SQLite, whose file is the shadow, with
+/// the tables and none of the rows: a read answered no rows as a success
+/// ("step: retry succeeded"), and a write answered DONE with nothing sent.
+/// The second such step of a read never returned. SQLite resets a halted
+/// statement itself and steps it again (sqlite3Step, `restart_step`); that
+/// reset comes through the shim's sqlite3_reset, which leaves SQLite alone
+/// for a statement of PostgreSQL's (reset_pg_stmt_locked); the statement
+/// stayed halted, and the loop has no other way out. Seen 2026-12-31 on the
+/// suite's rig, PostgreSQL two minutes in restarting on a loaded machine:
+/// Plex's HTTP thread span in `SELECT ... FROM accounts ac WHERE ac.id=:C1`
+/// and the server answered nothing more, PostgreSQL back or not.
+///
+/// The prepare has refused since 2026-10-16 (refuse_without_pool_connection);
+/// a statement Plex prepared before and kept reaches only the step. Upstream
+/// refuses at the head of the step when the handle's own session is gone
+/// (5573fc1, a session for each handle, which this fork does not have).
+///
+/// The refusal is not reported as a lost connection, so the step is not
+/// tried again (maybe_retry_step): the acquire that found no connection has
+/// been through the pool's own retries already, the same delays, and five
+/// more of those would hold a thread of Plex's for minutes.
+///
+/// A write already sent and a read already at its end answer DONE, as they
+/// would with a connection.
+unsafe fn step_without_connection(pg_stmt: *mut PgStmt) -> c_int {
+    let s = &*pg_stmt;
+    let finished = {
+        let _stmt_guard = PgStmt::lock_mutex(pg_stmt);
+        (s.is_pg == 1 && s.write_executed != 0) || (s.is_pg == 2 && s.read_done != 0)
+    };
+    if finished {
+        return SQLITE_DONE;
+    }
+    crate::db_interpose_conn_utils::log_error(&format!(
+        "STEP: {} -- refusing rather than the shadow: {}",
+        NO_CONNECTION_MSG,
+        cstr_prefix(
+            if s.pg_sql.is_null() { s.sql } else { s.pg_sql },
+            200,
+            "NULL"
+        )
+    ));
+    refuse_step(pg_stmt, NO_CONNECTION_MSG);
+    SQLITE_ERROR
+}
+
+/// Leave `msg` as the statement's error and as its handle's `sqlite3_errmsg`.
+unsafe fn refuse_step(pg_stmt: *mut PgStmt, msg: &str) {
+    let s = &*pg_stmt;
+    set_stmt_translation_error(pg_stmt, msg);
+    if !s.shadow_stmt.is_null() {
+        let handle_conn =
+            crate::pg_client::rust_pg_find_handle_connection(call_sqlite3_db_handle(s.shadow_stmt));
+        if !handle_conn.is_null() {
+            (&mut *handle_conn).set_last_error(SQLITE_ERROR, msg);
+        }
+    }
+}
+
+/// Refuse a statement of a handle whose transaction went with its
+/// connection (`pg_client::txn::is_lost`): run now, it would be committed on
+/// its own, outside the transaction Plex believes it is in. A statement
+/// that had finished is still done.
+unsafe fn step_in_lost_transaction(pg_stmt: *mut PgStmt) -> c_int {
+    let s = &*pg_stmt;
+    let finished = {
+        let _stmt_guard = PgStmt::lock_mutex(pg_stmt);
+        (s.is_pg == 1 && s.write_executed != 0) || (s.is_pg == 2 && s.read_done != 0)
+    };
+    if finished {
+        return SQLITE_DONE;
+    }
+    crate::db_interpose_conn_utils::log_error(&format!(
+        "STEP: {}: {}",
+        crate::pg_client::txn::LOST_MSG,
+        cstr_prefix(
+            if s.pg_sql.is_null() { s.sql } else { s.pg_sql },
+            200,
+            "NULL"
+        )
+    ));
+    refuse_step(pg_stmt, crate::pg_client::txn::LOST_MSG);
+    SQLITE_ERROR
+}
+
 fn set_stmt_translation_error(pg_stmt: *mut PgStmt, msg: &str) {
     unsafe {
         if pg_stmt.is_null() {
@@ -69,7 +168,30 @@ unsafe fn step_transaction_control(pg_stmt: *mut PgStmt) -> Option<c_int> {
     } else {
         call_sqlite3_db_handle(s.shadow_stmt)
     };
+    // A transaction that went with its connection is ended by Plex, not by
+    // PostgreSQL, which no longer has it (pg_client::txn::is_lost).
+    if let Some(answer) = crate::pg_client::txn::answer_lost(db, &cmd) {
+        return Some(match answer {
+            Ok(()) => SQLITE_DONE,
+            Err(msg) => {
+                refuse_step(pg_stmt, &msg);
+                SQLITE_ERROR
+            }
+        });
+    }
     let conn = transaction_connection(db);
+    // A ROLLBACK with no connection has nothing to roll back: a transaction
+    // lives on the connection its BEGIN went to, and with that gone
+    // PostgreSQL has rolled it back. Refusing it left Plex, which rolls back
+    // on its error path, with a second error for the same outage.
+    if conn.is_null()
+        && matches!(
+            cmd,
+            crate::pg_client::txn::TxnCmd::Rollback | crate::pg_client::txn::TxnCmd::RollbackTo(_)
+        )
+    {
+        return Some(SQLITE_DONE);
+    }
     match crate::pg_client::txn::run(conn, db, &cmd) {
         Ok(()) => Some(SQLITE_DONE),
         Err(msg) => {
@@ -310,6 +432,16 @@ unsafe fn my_sqlite3_step_impl(p_stmt: *mut sqlite3_stmt) -> c_int {
         }
     }
 
+    if !pg_stmt.is_null() {
+        let s = &*pg_stmt;
+        if (s.is_pg == 1 || s.is_pg == 2)
+            && !s.shadow_stmt.is_null()
+            && crate::pg_client::txn::is_lost(call_sqlite3_db_handle(s.shadow_stmt))
+        {
+            return step_in_lost_transaction(pg_stmt);
+        }
+    }
+
     let mut exec_conn: *mut PgConnection = std::ptr::null_mut();
 
     if !pg_stmt.is_null() {
@@ -359,6 +491,15 @@ unsafe fn my_sqlite3_step_impl(p_stmt: *mut sqlite3_stmt) -> c_int {
                     }
                 }
             }
+        }
+    }
+
+    // What PostgreSQL answers is never stepped in SQLite, connection or not.
+    if !pg_stmt.is_null() {
+        let s = &*pg_stmt;
+        let connected = !exec_conn.is_null() && !(&*exec_conn).conn.is_null();
+        if (s.is_pg == 1 || s.is_pg == 2) && !connected {
+            return step_without_connection(pg_stmt);
         }
     }
 

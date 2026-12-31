@@ -65,6 +65,12 @@ pub struct PgConnection {
     /// constraint that refused the insert then let through. 0 fails those
     /// writes too, loudly.
     pub last_insert_failed: AtomicI32,
+    /// Set on a Live TV guide's handle that turned out, when its session was
+    /// first made after the open, to have no schema in PostgreSQL: the guide
+    /// is the SQLite file it is, as `rust_pg_connect` decides at the open
+    /// when PostgreSQL answers there (`pg_client::revive_handle_session`).
+    /// Appended, as the two before it.
+    pub stays_sqlite: AtomicI32,
 }
 
 impl PgConnection {

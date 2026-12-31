@@ -279,4 +279,66 @@ mod tests {
         crate::pg_client::rust_pg_unregister_connection(handle);
         assert!(conn_unref(handle));
     }
+
+    // A guide's or the blobs handle whose own session was lost read as a
+    // SQLite handle, and its statements were prepared on the shadow: a guide
+    // with nothing in it, as a success. Refused, as the library's are.
+    #[test]
+    fn a_guide_statement_with_no_session_is_refused_with_busy() {
+        use super::internal_flow::{refuse_without_pool_connection, NO_POOL_CONNECTION_MSG};
+        use crate::ffi_types::{conn_ref, conn_unref, sqlite3, sqlite3_stmt, PgConnection};
+        use crate::guide_writer::tests::{DIR, GUIDE};
+        use std::ffi::CStr;
+
+        let handle =
+            unsafe { libc::calloc(1, std::mem::size_of::<PgConnection>()) as *mut PgConnection };
+        conn_ref(handle);
+        let db = 0x7b5e_0002usize as *mut sqlite3;
+        unsafe {
+            let h = &mut *handle;
+            for (i, b) in format!("{DIR}/{GUIDE}").bytes().enumerate() {
+                h.db_path[i] = b as std::os::raw::c_char;
+            }
+            // As the step leaves it when the session is lost.
+            h.is_pg_active = 0;
+            h.shadow_db = db;
+        }
+        crate::pg_client::rust_pg_register_connection(handle);
+
+        let select = CString::new("SELECT id FROM metadata_items WHERE metadata_type = 4").unwrap();
+        let mut stmt: *mut sqlite3_stmt = 0x1usize as *mut sqlite3_stmt;
+        let rc = unsafe {
+            refuse_without_pool_connection(
+                db,
+                std::ptr::null_mut(),
+                select.as_ptr(),
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, Some(super::SQLITE_BUSY));
+        assert!(stmt.is_null(), "no statement is handed out");
+        unsafe {
+            let h = &*handle;
+            assert_eq!(h.last_error_code, super::SQLITE_BUSY);
+            assert_eq!(
+                CStr::from_ptr(h.last_error.as_ptr()).to_str().unwrap(),
+                NO_POOL_CONNECTION_MSG
+            );
+        }
+        let pragma = CString::new("PRAGMA foreign_keys").unwrap();
+        let rc = unsafe {
+            refuse_without_pool_connection(
+                db,
+                std::ptr::null_mut(),
+                pragma.as_ptr(),
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, None, "what belongs to the shadow still goes there");
+
+        crate::pg_client::rust_pg_unregister_connection(handle);
+        assert!(conn_unref(handle));
+    }
 }

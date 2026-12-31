@@ -200,6 +200,17 @@ def pg_restart():
     pg_wait()
 
 
+def pg_stop():
+    """PostgreSQL gone, and its name with it: nothing answers at its address
+    until pg_start."""
+    docker("stop", "-t", "20", PG)
+
+
+def pg_start():
+    docker("start", PG)
+    pg_wait()
+
+
 # ---------------------------------------------------------------- plex
 def prefs_xml(extra=None):
     attrs = dict(PREFS)

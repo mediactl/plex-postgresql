@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::os::raw::{c_char, c_int};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::db_interpose_conn_utils::{log_error, log_info, PthreadMutexGuard};
@@ -280,14 +280,43 @@ struct Registry {
     by_conn: HashMap<usize, TxnState>,
     /// SQLite handle (pointer) -> the connection its transaction is on.
     pins: HashMap<usize, usize>,
+    /// SQLite handle (pointer) -> the transaction it believes it is in and
+    /// PostgreSQL no longer has: its connection went (see `is_lost`).
+    lost: HashMap<usize, TxnState>,
 }
 
 static TXN: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
     Mutex::new(Registry {
         by_conn: HashMap::new(),
         pins: HashMap::new(),
+        lost: HashMap::new(),
     })
 });
+
+/// How many handles are in `Registry::lost`, so that the step of every
+/// statement can ask `is_lost` without taking the registry's lock.
+static LOST_HANDLES: AtomicUsize = AtomicUsize::new(0);
+
+/// The errmsg of a statement refused because its transaction is lost.
+pub(crate) const LOST_MSG: &str =
+    "plex-postgresql: the transaction was lost with its PostgreSQL connection and is rolled back";
+
+impl Registry {
+    /// Record that `state`, open on a connection that has gone, is lost to
+    /// the handle it was pinned to.
+    fn lose(&mut self, state: TxnState) {
+        if state.is_open() && state.db != 0 {
+            self.lost.insert(state.db, state);
+            LOST_HANDLES.store(self.lost.len(), Ordering::Release);
+        }
+    }
+
+    fn found(&mut self, db: usize) {
+        if self.lost.remove(&db).is_some() {
+            LOST_HANDLES.store(self.lost.len(), Ordering::Release);
+        }
+    }
+}
 
 static ENABLED: AtomicI32 = AtomicI32::new(-1);
 
@@ -352,8 +381,8 @@ pub(crate) fn in_transaction(conn: *const PgConnection) -> bool {
 }
 
 /// Drop whatever transaction state `conn` had: it has been reset,
-/// reconnected, rolled back by the pool or closed. Logged when a transaction
-/// was open, because Plex's COMMIT of it will now be a no-op.
+/// reconnected, rolled back by the pool or closed. A transaction that was
+/// open on it is lost to its handle (`is_lost`), and logged.
 pub(crate) fn forget_connection(conn: *const PgConnection) {
     if conn.is_null() {
         return;
@@ -361,31 +390,105 @@ pub(crate) fn forget_connection(conn: *const PgConnection) {
     let mut reg = mutex_lock(&TXN);
     if let Some(state) = reg.by_conn.remove(&(conn as usize)) {
         if state.is_open() {
-            log_info_lazy!(
-                "TXN: transaction on conn {:p} (db {:#x}, {} level(s)) rolled back by the shim; the handle's COMMIT will be a no-op",
+            log_error(&format!(
+                "TXN: transaction on conn {:p} (db {:#x}, {} level(s)) went with its connection and is rolled back; the handle's statements are refused until it ends it",
                 conn,
                 state.db,
                 state.frames.len()
-            );
+            ));
+            reg.lose(state);
         }
     }
     reg.pins.retain(|_, c| *c != conn as usize);
 }
 
-/// Drop the pin `db` holds, when the handle closes.
+/// Drop the pin `db` holds, when the handle closes, and a transaction it
+/// had lost: the handle will end neither.
 pub(crate) fn forget_db(db: usize) {
     let mut reg = mutex_lock(&TXN);
+    reg.found(db);
     if let Some(conn) = reg.pins.remove(&db) {
-        if let Some(state) = reg.by_conn.get(&conn) {
+        if let Some(state) = reg.by_conn.get_mut(&conn) {
             if state.is_open() && state.db == db {
                 log_info_lazy!(
                     "TXN: handle {:#x} closed with a transaction open on conn {:#x}; the pool rolls it back on release",
                     db,
                     conn
                 );
+                // Nobody's from here: the rollback must not be recorded as
+                // lost to whichever handle is next given this address.
+                state.db = 0;
             }
         }
     }
+}
+
+/// Whether `db` believes it is in a transaction PostgreSQL no longer has.
+///
+/// A transaction lives on one connection. When that connection goes --
+/// PostgreSQL restarted, a failover, the network -- the server has rolled
+/// the transaction back, and until 2026-12-31 the shim reconnected and
+/// carried on: the handle's remaining statements ran one by one in
+/// autocommit on the new session and its COMMIT was a no-op answered as
+/// done. What Plex wrote before the loss was gone, what it wrote after was
+/// kept, and Plex was told the whole had been committed: half a library
+/// item, or a Live TV guide load with a hole in it.
+///
+/// It is PostgreSQL's own rule for a failed transaction now: every
+/// statement of the handle is refused until Plex ends the transaction
+/// (`answer_lost`), its COMMIT is an error and its ROLLBACK is done.
+pub(crate) fn is_lost(db: *const sqlite3) -> bool {
+    if db.is_null() || LOST_HANDLES.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    mutex_lock(&TXN).lost.contains_key(&(db as usize))
+}
+
+/// Answer a transaction-control statement on a handle whose transaction is
+/// lost, without sending anything. None when the handle has lost none, and
+/// the caller runs the statement as usual.
+///
+/// The frames Plex believes it holds are followed with `plan`, so that the
+/// loss ends where Plex ends the transaction and not before: a ROLLBACK or
+/// a ROLLBACK TO is done (there is nothing left to roll back); a COMMIT, a
+/// RELEASE or a SAVEPOINT is an error. A BEGIN is the start of the next
+/// transaction: SQLite refuses one inside a transaction, so Plex sends it
+/// only when it holds the last to be over.
+pub(crate) fn answer_lost(db: *const sqlite3, cmd: &TxnCmd) -> Option<Result<(), String>> {
+    if db.is_null() || LOST_HANDLES.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut reg = mutex_lock(&TXN);
+    let state = reg.lost.get(&(db as usize))?.clone();
+    if matches!(cmd, TxnCmd::Begin) {
+        reg.found(db as usize);
+        return None;
+    }
+    let (_, next) = plan(&state, cmd);
+    if next.is_open() {
+        reg.lost.insert(db as usize, next);
+    } else {
+        reg.found(db as usize);
+        log_info(&format!(
+            "TXN: handle {:p} ended the transaction it had lost ({:?})",
+            db, cmd
+        ));
+    }
+    match cmd {
+        TxnCmd::Rollback | TxnCmd::RollbackTo(_) => Some(Ok(())),
+        _ => Some(Err(LOST_MSG.to_string())),
+    }
+}
+
+/// A transaction of `levels` BEGINs open for `db` on `conn`, as `run`
+/// leaves one, for the tests of other modules.
+#[cfg(test)]
+pub(crate) fn open_for_tests(conn: *const PgConnection, db: *const sqlite3) {
+    let (_, mut state) = plan(&TxnState::default(), &TxnCmd::Begin);
+    state.db = db as usize;
+    let mut reg = mutex_lock(&TXN);
+    reg.pins.insert(db as usize, conn as usize);
+    reg.by_conn.insert(conn as usize, state);
 }
 
 /// Run a transaction-control statement for handle `db` on `conn`.
@@ -450,6 +553,13 @@ pub(crate) fn run(conn: *mut PgConnection, db: *const sqlite3, cmd: &TxnCmd) -> 
             {
                 reg.by_conn.remove(&(conn as usize));
                 reg.pins.retain(|_, pc| *pc != conn as usize);
+                // A COMMIT or ROLLBACK that failed has ended the transaction
+                // and told Plex so. Anything else that found the transaction
+                // gone -- the connection went under a SAVEPOINT -- leaves
+                // Plex inside one PostgreSQL no longer has.
+                if !matches!(cmd, TxnCmd::Commit | TxnCmd::Rollback) {
+                    reg.lose(current);
+                }
             }
             return Err(msg);
         }
@@ -676,6 +786,123 @@ mod tests {
         forget_connection(conn);
         assert!(pinned_conn(db).is_null());
         assert!(!in_transaction(conn));
+        forget_db(db as usize);
+        unsafe { libc::free(conn as *mut libc::c_void) };
+    }
+
+    /// A connection with a transaction open on it for `db`, as `run` leaves
+    /// one after `commands`.
+    fn open_transaction(db: *const sqlite3, commands: &[TxnCmd]) -> *mut PgConnection {
+        let conn =
+            unsafe { libc::calloc(1, std::mem::size_of::<PgConnection>()) as *mut PgConnection };
+        unsafe { (*conn).is_pg_active = 1 };
+        let mut state = TxnState::default();
+        for cmd in commands {
+            state = plan(&state, cmd).1;
+        }
+        state.db = db as usize;
+        let mut reg = mutex_lock(&TXN);
+        reg.pins.insert(db as usize, conn as usize);
+        reg.by_conn.insert(conn as usize, state);
+        conn
+    }
+
+    fn lost() -> Option<Result<(), String>> {
+        Some(Err(LOST_MSG.to_string()))
+    }
+
+    // The connection a transaction was on went, and the shim reconnected
+    // and carried on in autocommit: what Plex wrote before was rolled back,
+    // what it wrote after was kept, and its COMMIT was answered as done.
+    #[test]
+    fn a_transaction_that_went_with_its_connection_is_lost_until_plex_ends_it() {
+        let db = 0x51a0usize as *const sqlite3;
+        let conn = open_transaction(db, &[TxnCmd::Begin]);
+        assert!(!is_lost(db));
+        forget_connection(conn);
+        assert!(is_lost(db));
+        assert!(pinned_conn(db).is_null());
+
+        // Inside it nothing is sent, and it is still lost.
+        assert_eq!(answer_lost(db, &TxnCmd::Savepoint("a".into())), lost());
+        assert_eq!(
+            answer_lost(db, &TxnCmd::RollbackTo("a".into())),
+            Some(Ok(()))
+        );
+        assert_eq!(answer_lost(db, &TxnCmd::Release("a".into())), lost());
+        assert!(is_lost(db));
+
+        // Its COMMIT is an error, and the end of it.
+        assert_eq!(answer_lost(db, &TxnCmd::Commit), lost());
+        assert!(!is_lost(db));
+        assert_eq!(
+            answer_lost(db, &TxnCmd::Commit),
+            None,
+            "the next is run as usual"
+        );
+        unsafe { libc::free(conn as *mut libc::c_void) };
+    }
+
+    #[test]
+    fn the_rollback_of_a_lost_transaction_is_done() {
+        let db = 0x51a1usize as *const sqlite3;
+        let conn = open_transaction(db, &[TxnCmd::Begin, TxnCmd::Savepoint("a".into())]);
+        forget_connection(conn);
+        assert_eq!(answer_lost(db, &TxnCmd::Rollback), Some(Ok(())));
+        assert!(!is_lost(db));
+        unsafe { libc::free(conn as *mut libc::c_void) };
+    }
+
+    #[test]
+    fn a_lost_transaction_a_savepoint_began_ends_at_its_release() {
+        let db = 0x51a2usize as *const sqlite3;
+        let conn = open_transaction(db, &[TxnCmd::Savepoint("a".into())]);
+        forget_connection(conn);
+        assert_eq!(answer_lost(db, &TxnCmd::Release("a".into())), lost());
+        assert!(!is_lost(db), "the release was its commit");
+        unsafe { libc::free(conn as *mut libc::c_void) };
+    }
+
+    // SQLite refuses a BEGIN inside a transaction, so Plex sends one only
+    // when it holds the last to be over: the loss must not outlive that.
+    #[test]
+    fn a_begin_on_a_handle_that_lost_a_transaction_starts_the_next() {
+        let db = 0x51a3usize as *const sqlite3;
+        let conn = open_transaction(db, &[TxnCmd::Begin]);
+        forget_connection(conn);
+        assert!(is_lost(db));
+        assert_eq!(answer_lost(db, &TxnCmd::Begin), None);
+        assert!(!is_lost(db));
+        unsafe { libc::free(conn as *mut libc::c_void) };
+    }
+
+    // The pool rolls back what a closed handle left open, and the address
+    // is the next handle's.
+    #[test]
+    fn a_closed_handle_has_lost_nothing() {
+        let db = 0x51a4usize as *const sqlite3;
+        let conn = open_transaction(db, &[TxnCmd::Begin]);
+        forget_db(db as usize);
+        forget_connection(conn);
+        assert!(!is_lost(db), "closed first, then rolled back by the pool");
+
+        let conn2 = open_transaction(db, &[TxnCmd::Begin]);
+        forget_connection(conn2);
+        assert!(is_lost(db));
+        forget_db(db as usize);
+        assert!(!is_lost(db), "lost first, then closed");
+        unsafe {
+            libc::free(conn as *mut libc::c_void);
+            libc::free(conn2 as *mut libc::c_void);
+        }
+    }
+
+    #[test]
+    fn a_connection_with_no_transaction_open_loses_none() {
+        let db = 0x51a5usize as *const sqlite3;
+        let conn = open_transaction(db, &[TxnCmd::Begin, TxnCmd::Commit]);
+        forget_connection(conn);
+        assert!(!is_lost(db));
         unsafe { libc::free(conn as *mut libc::c_void) };
     }
 

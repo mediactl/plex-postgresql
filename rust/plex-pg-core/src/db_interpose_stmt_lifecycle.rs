@@ -100,6 +100,8 @@ mod tests {
 
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static FINALIZE_CALLS: AtomicI32 = AtomicI32::new(0);
+    /// The real steps the shim made of these tests' statements.
+    static STEP_CALLS: AtomicI32 = AtomicI32::new(0);
     /// What `sqlite3_next_stmt` reports as the fake connection's live statement.
     static LIVE_STMT: AtomicUsize = AtomicUsize::new(0);
     /// What the fake exec, step and prepares finalize inside themselves.
@@ -173,6 +175,7 @@ mod tests {
                 close_v2: c::orig_sqlite3_close_v2,
             });
             FINALIZE_CALLS.store(0, Ordering::Relaxed);
+            STEP_CALLS.store(0, Ordering::Relaxed);
             reset_test_state();
             c::orig_sqlite3_finalize = Some(fake_finalize);
             c::orig_sqlite3_sql = Some(fake_sql);
@@ -190,6 +193,11 @@ mod tests {
         /// The real finalizes the shim made of these tests' statements.
         fn finalize_calls(&self) -> i32 {
             FINALIZE_CALLS.load(Ordering::Acquire)
+        }
+
+        /// The real steps the shim made of them.
+        fn step_calls(&self) -> i32 {
+            STEP_CALLS.load(Ordering::Acquire)
         }
     }
 
@@ -272,6 +280,7 @@ mod tests {
         if !is_fake(stmt) {
             return reals().step.map(|f| f(stmt)).unwrap_or(SQLITE_ERROR);
         }
+        STEP_CALLS.fetch_add(1, Ordering::AcqRel);
         finalize_internal_stmt();
         101
     }
@@ -411,6 +420,191 @@ mod tests {
             assert_eq!(rust_my_sqlite3_finalize(stmt), SQLITE_OK);
             assert_eq!(fakes.finalize_calls(), 1);
         }
+    }
+
+    /// A statement PostgreSQL answers, as the prepare registers it, on a
+    /// handle no connection can be had for.
+    unsafe fn pg_stmt_without_connection(
+        stmt: *mut sqlite3_stmt,
+        sql: &std::ffi::CStr,
+        is_pg: c_int,
+    ) {
+        let pg = crate::pg_statement::rust_stmt_create(ptr::null_mut(), sql.as_ptr(), stmt);
+        (*pg).is_pg = is_pg;
+        (*pg).pg_sql = libc::strdup(sql.as_ptr());
+        crate::pg_statement::pg_register_stmt(stmt, pg);
+    }
+
+    /// With no connection to be had -- PostgreSQL down, the pool with none to
+    /// give -- the step of a read went on to SQLite, whose file is the shadow:
+    /// no rows, as a success, and at the second such step a loop inside
+    /// SQLite with no end (db_interpose_step::step_without_connection). It is
+    /// refused, SQLite is not stepped, and the step is not one to try again:
+    /// the pool has been through its retries by then.
+    #[test]
+    fn a_read_with_no_connection_is_refused_and_not_stepped_in_sqlite() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        unsafe {
+            let fakes = FakeSqlite::install();
+            let stmt = 0x2480usize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(stmt, c"SELECT id FROM accounts WHERE id = $1", 2);
+            for _ in 0..2 {
+                assert_eq!(
+                    crate::db_interpose_step::step_once_for_tests(stmt),
+                    (SQLITE_ERROR, false)
+                );
+                assert_eq!(rust_my_sqlite3_reset(stmt), SQLITE_OK);
+            }
+            assert_eq!(fakes.step_calls(), 0);
+            assert_eq!(rust_my_sqlite3_finalize(stmt), SQLITE_OK);
+        }
+    }
+
+    /// The write answered DONE with nothing sent.
+    #[test]
+    fn a_write_with_no_connection_is_refused_and_not_reported_done() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        unsafe {
+            let fakes = FakeSqlite::install();
+            let stmt = 0x2484usize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(stmt, c"UPDATE accounts SET name = $1 WHERE id = $2", 1);
+            assert_eq!(
+                crate::db_interpose_step::step_once_for_tests(stmt),
+                (SQLITE_ERROR, false)
+            );
+            assert_eq!(fakes.step_calls(), 0);
+            assert_eq!(rust_my_sqlite3_finalize(stmt), SQLITE_OK);
+        }
+    }
+
+    /// What is already over stays over: a write that was sent and a read at
+    /// its end answer DONE whether or not a connection can still be had.
+    #[test]
+    fn a_finished_statement_with_no_connection_is_still_done() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        unsafe {
+            let fakes = FakeSqlite::install();
+            let write = 0x2488usize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(write, c"UPDATE accounts SET name = $1 WHERE id = $2", 1);
+            (*pg_find_any_stmt(write)).write_executed = 1;
+            let read = 0x248cusize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(read, c"SELECT id FROM accounts WHERE id = $1", 2);
+            (*pg_find_any_stmt(read)).read_done = 1;
+            for stmt in [write, read] {
+                assert_eq!(
+                    crate::db_interpose_step::step_once_for_tests(stmt),
+                    (crate::db_interpose_step::SQLITE_DONE, false)
+                );
+                assert_eq!(rust_my_sqlite3_finalize(stmt), SQLITE_OK);
+            }
+            assert_eq!(fakes.step_calls(), 0);
+        }
+    }
+
+    /// A ROLLBACK with no connection has nothing left to roll back and is
+    /// done; a BEGIN or a COMMIT with none is refused.
+    #[test]
+    fn a_rollback_with_no_connection_is_done_and_a_commit_is_refused() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _env = crate::test_utils::env_lock().lock().unwrap();
+        let prev = std::env::var("PLEX_PG_TRANSACTIONS").ok();
+        std::env::remove_var("PLEX_PG_TRANSACTIONS");
+        crate::pg_client::txn::reset_enabled_for_tests();
+        unsafe {
+            let fakes = FakeSqlite::install();
+            for (n, (sql, rc)) in [
+                (c"ROLLBACK", crate::db_interpose_step::SQLITE_DONE),
+                (c"ROLLBACK TO a", crate::db_interpose_step::SQLITE_DONE),
+                (c"BEGIN", SQLITE_ERROR),
+                (c"COMMIT", SQLITE_ERROR),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let stmt = (0x2490usize + 4 * n) as *mut sqlite3_stmt;
+                pg_stmt_without_connection(stmt, sql, 3);
+                assert_eq!(
+                    crate::db_interpose_step::step_once_for_tests(stmt),
+                    (rc, false),
+                    "{sql:?}"
+                );
+                assert_eq!(rust_my_sqlite3_finalize(stmt), SQLITE_OK);
+            }
+            assert_eq!(fakes.step_calls(), 0);
+        }
+        if let Some(v) = prev {
+            std::env::set_var("PLEX_PG_TRANSACTIONS", v);
+        }
+        crate::pg_client::txn::reset_enabled_for_tests();
+    }
+
+    /// A statement of a transaction that went with its connection is not
+    /// run on the next one, where it would be kept on its own: refused, with
+    /// the reason, until Plex ends the transaction; its COMMIT is an error.
+    #[test]
+    fn a_statement_of_a_lost_transaction_is_refused_until_plex_ends_it() {
+        use crate::pg_client::txn;
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _env = crate::test_utils::env_lock().lock().unwrap();
+        let prev = std::env::var("PLEX_PG_TRANSACTIONS").ok();
+        std::env::remove_var("PLEX_PG_TRANSACTIONS");
+        txn::reset_enabled_for_tests();
+        unsafe {
+            let fakes = FakeSqlite::install();
+            let conn = libc::calloc(1, std::mem::size_of::<crate::ffi_types::PgConnection>())
+                as *mut crate::ffi_types::PgConnection;
+            (*conn).is_pg_active = 1;
+            txn::open_for_tests(conn, FAKE_DB);
+            txn::forget_connection(conn);
+            // The handle the statements are on, for its errmsg: the blobs
+            // database's, which owns its connection and here has none.
+            let handle = libc::calloc(1, std::mem::size_of::<crate::ffi_types::PgConnection>())
+                as *mut crate::ffi_types::PgConnection;
+            crate::ffi_types::conn_ref(handle);
+            for (i, b) in b"/x/com.plexapp.plugins.library.blobs.db"
+                .iter()
+                .enumerate()
+            {
+                (*handle).db_path[i] = *b as std::os::raw::c_char;
+            }
+            (*handle).is_pg_active = 1;
+            (*handle).shadow_db = FAKE_DB;
+            crate::pg_client::rust_pg_register_connection(handle);
+
+            let write = 0x24a0usize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(write, c"UPDATE accounts SET name = $1 WHERE id = $2", 1);
+            let read = 0x24a4usize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(read, c"SELECT id FROM accounts WHERE id = $1", 2);
+            let commit = 0x24a8usize as *mut sqlite3_stmt;
+            pg_stmt_without_connection(commit, c"COMMIT", 3);
+            for stmt in [write, read, commit] {
+                assert!(txn::is_lost(FAKE_DB), "still lost before {stmt:p}");
+                (*handle).clear_last_error();
+                assert_eq!(
+                    crate::db_interpose_step::step_once_for_tests(stmt),
+                    (SQLITE_ERROR, false)
+                );
+                assert_eq!(
+                    std::ffi::CStr::from_ptr((*handle).last_error.as_ptr())
+                        .to_str()
+                        .unwrap(),
+                    txn::LOST_MSG,
+                    "{stmt:p}"
+                );
+            }
+            assert!(!txn::is_lost(FAKE_DB), "the COMMIT ended it");
+            assert_eq!(fakes.step_calls(), 0);
+            for stmt in [write, read, commit] {
+                assert_eq!(rust_my_sqlite3_finalize(stmt), SQLITE_OK);
+            }
+            crate::pg_client::rust_pg_unregister_connection(handle);
+            assert!(crate::ffi_types::conn_unref(handle));
+            libc::free(conn as *mut libc::c_void);
+        }
+        if let Some(v) = prev {
+            std::env::set_var("PLEX_PG_TRANSACTIONS", v);
+        }
+        txn::reset_enabled_for_tests();
     }
 
     /// The cached read steps the statement in SQLite before PostgreSQL

@@ -15,6 +15,13 @@ pub(super) fn note_pg_conn_error() {
     STEP_PG_CONN_ERROR.with(|c| c.set(1));
 }
 
+/// Whether the last step on this thread reported a connection error, and
+/// forgets it.
+#[cfg(test)]
+pub(super) fn take_conn_error_for_tests() -> bool {
+    STEP_PG_CONN_ERROR.with(|c| c.replace(0)) != 0
+}
+
 pub(super) fn maybe_retry_step(p_stmt: *mut sqlite3_stmt, rc: c_int) -> Option<c_int> {
     let mut delays = [0i32; PG_RETRY_MAX_DELAYS];
     let mut max_retries = 0i32;

@@ -183,5 +183,14 @@ pub(super) unsafe fn ensure_connection_ready(
     if !cfg.is_null() {
         apply_pg_session_settings(ec.conn, &*cfg, ec.db_path.as_ptr());
     }
+    // The connection is back and the transaction this statement was part of
+    // is not: on the new session it would run, and be kept, on its own.
+    let shadow = (&*pg_stmt).shadow_stmt;
+    if !shadow.is_null() && crate::pg_client::txn::is_lost(sqlite3_db_handle(shadow)) {
+        ec.set_last_error(SQLITE_ERROR, crate::pg_client::txn::LOST_MSG);
+        conn_guard.unlock();
+        *stmt_guard = None; // unlock
+        return Err(STEP_RESULT_ERROR);
+    }
     Ok(())
 }

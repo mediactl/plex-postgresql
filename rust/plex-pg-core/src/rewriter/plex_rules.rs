@@ -1,12 +1,13 @@
 use sqlparser::ast::Statement;
 
-use crate::{collation, groupby, notin, query};
+use crate::{collation, cte, groupby, notin, query};
 
 use super::rules::{RewriteContext, RewriteRule};
 
 struct GroupByRule;
 struct QueryRule;
 struct CollationRule;
+struct CteRule;
 struct NotInRule;
 
 impl RewriteRule for GroupByRule {
@@ -39,6 +40,18 @@ impl RewriteRule for CollationRule {
     }
 }
 
+// After the placeholders are numbered and the query rule has put a limit in
+// one form: it moves a recursion's limit, parameter and all.
+impl RewriteRule for CteRule {
+    fn name(&self) -> &'static str {
+        "cte"
+    }
+
+    fn apply(&self, stmt: &mut Statement, _ctx: &mut RewriteContext<'_>) {
+        cte::transform(stmt);
+    }
+}
+
 // Last: it sees a statement as the rules before it leave it, and only
 // rewrites its tag exclusions (`NOT IN` over a tag's items).
 impl RewriteRule for NotInRule {
@@ -56,6 +69,7 @@ pub fn plex_rules() -> Vec<Box<dyn RewriteRule>> {
         Box::new(GroupByRule),
         Box::new(QueryRule),
         Box::new(CollationRule),
+        Box::new(CteRule),
         Box::new(NotInRule),
     ]
 }

@@ -1398,6 +1398,16 @@ fn column_kind(expr: &Expr) -> Option<ColumnKind> {
     }
 }
 
+/// The affinity of a SELECT's output column, when it is a column of one of
+/// the SELECT's own tables.
+pub(crate) fn output_kind(select: &Select, index: usize) -> Option<ColumnKind> {
+    let _scope = TableScope::enter(scoped_tables(&select.from));
+    match select.projection.get(index)? {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => column_kind(expr),
+        _ => None,
+    }
+}
+
 /// Whether a table of the innermost scope has a column of this name.
 fn is_known_column(name: &str) -> bool {
     let name = name.to_lowercase();

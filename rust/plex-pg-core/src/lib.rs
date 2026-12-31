@@ -25,6 +25,7 @@
 pub mod byte_utils;
 pub mod c_abi;
 pub mod collation;
+pub mod cte;
 pub mod db_interpose_bind;
 pub mod db_interpose_column;
 pub mod db_interpose_common;

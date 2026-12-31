@@ -49,6 +49,7 @@ mod tests {
                 "groupby",
                 "query",
                 "collation",
+                "cte",
                 "notin",
             ]
         );

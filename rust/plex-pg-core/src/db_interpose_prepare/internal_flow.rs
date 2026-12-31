@@ -184,8 +184,10 @@ fn maybe_log_txn_route(
 pub(crate) const NO_POOL_CONNECTION_MSG: &str =
     "plex-postgresql: no PostgreSQL connection available";
 
-/// Refuse a statement on a PostgreSQL-backed library handle when the pool
-/// gave no connection, rather than prepare it on the shadow SQLite.
+/// Refuse a statement on a PostgreSQL-backed handle when there is no
+/// connection for it -- the pool gave none for the library, or a blobs or
+/// guide handle's own session is gone and could not be made again -- rather
+/// than prepare it on the shadow SQLite.
 ///
 /// Until 2026-10-16 a full pool made `rust_pg_find_connection` answer null
 /// and the prepare carried on as for a SQLite handle: the read ran against
@@ -196,6 +198,11 @@ pub(crate) const NO_POOL_CONNECTION_MSG: &str =
 /// Passthrough SQL (sqlite_master, fts3_tokenizer, the engine's own
 /// configuration) and skipped SQL (PRAGMA) belong to the shadow and are
 /// prepared there whatever the pool says.
+///
+/// Only the library's handles were refused until 2026-12-31. A guide's
+/// handle whose session was lost read as a SQLite handle, and its new
+/// statements were prepared on the shadow: a guide with no channels and no
+/// programmes, answered as success.
 pub(super) unsafe fn refuse_without_pool_connection(
     db: *mut sqlite3,
     pg_conn: *mut PgConnection,
@@ -203,7 +210,7 @@ pub(super) unsafe fn refuse_without_pool_connection(
     pp_stmt: *mut *mut sqlite3_stmt,
     pz_tail: *mut *const c_char,
 ) -> Option<c_int> {
-    if !pg_conn.is_null() || !crate::pg_client::handle_is_pg_library(db) {
+    if !pg_conn.is_null() || !crate::pg_client::handle_is_pg_backed(db) {
         return None;
     }
     let sql_str = crate::db_interpose_helpers::cstr_to_str_or_empty(z_sql);

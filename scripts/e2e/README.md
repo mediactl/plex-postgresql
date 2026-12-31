@@ -34,7 +34,7 @@ python3 scripts/e2e/run.py down
 | --- | --- |
 | `--image IMAGE` | test this image instead of building `Dockerfile.standalone` from the tree |
 | `--plex-version V` | the build's `PLEX_VERSION`, to test the tree on another Plex release |
-| `--stock VERSION` | `plexinc/pms-docker:VERSION` with no shim and no PostgreSQL: the reference |
+| `--stock VERSION` | `plexinc/pms-docker:VERSION` with no shim and no PostgreSQL: the reference. With `--from OLDVERSION` the stock server starts on that release first: what an upgrade does where there is no shim |
 | `--from IMAGE` | start on this image, run the checks, then move to the image under test on the same database and configuration and run every check again: an upgrade |
 | `--expect-migration V` | a `schema_migrations` version the server under test has to record (repeatable) |
 | `--keep` | leave the rig up after `all` |
@@ -80,6 +80,7 @@ defaults are:
 | `FIXED` | a known fault's check passed. The run fails, so the `gap=` is taken off the check with the fix |
 | `skip` | the check needs something the run does not have: `pg` (the shim), `loads`, `slow` |
 | `blocked` | a check the others build on failed first |
+| `mended` | with `--from`: the check failed on the old image and passes on the image under test. Not counted against the run |
 
 A check without `needs=("pg",)` asks only what Plex answers, so it runs
 against a stock server too, where a `gap` is an ordinary check. **An
@@ -101,14 +102,14 @@ and the gate leaves that out.
 | Group | What is checked | Entries |
 | --- | --- | --- |
 | `boot` | the server starts on the release the image pins; the schema is whole (tables, UNIQUE indexes, collations, the blobs table); the shim is loaded in the server process; every migration is recorded | .59 .62 |
-| `scan` | film, show and music libraries are made and scanned: every film, show, season, episode, artist, album and track once, with its streams analysed; a photo library with its albums and its timeline; a rescan adds nothing; a file added is scanned in, one removed is trashed and the trash emptied | .31 .59 .63 |
-| `browse` | every route a client reads answers; sorts (title under ICU's rules, duration, year, pages); filters; first characters; search, with accents and an apostrophe; voice search; a music library's pages | .31 .33 .44 .59 .63 |
+| `scan` | film, show and music libraries are made and scanned: every film, show, season, episode, artist, album and track once, with its streams analysed, an AAC stream's profile too from 1.43.6; a photo library with its albums and its timeline, each album with a cover; a rescan adds nothing; a file added is scanned in, one removed is trashed and the trash emptied | .31 .59 .63 |
+| `browse` | every route a client reads answers; sorts (title under ICU's rules, duration, year, pages); filters, and the languages a library lists to filter by; first characters; search, with accents and an apostrophe; voice search; a music library's pages | .31 .33 .44 .59 .63 |
 | `state` | progress, finishing, scrobble and unscrobble, a rating, history, the chosen audio and subtitle track; a file played whole and by range, the direct-play decision, a poster and its resized copy; statistics rows as SQLite writes them | .31 .40 .58 .59 |
 | `edit` | fields with quotes, a backslash and an emoji; tags added, removed and filtered by, an excluded label; a show's settings; playlists and play queues; collections made, reordered and renamed; a smart collection's `server://` filter; the three collection modes; server and library settings | .31 .34 .39 .40 .57 .60 |
 | `livetv` | a tuner, a DVR and its channel map; the guide's grid, by type, by hour and by day; What's On; the guide as a library; search with an apostrophe; a reload that replaces the guide whole and leaves no descriptor on the old one; the guide served from `epg_<uuid>`; no statement timeout on a guide's connections; a load into a guide this server may not write; staged loads | .35 .36 .37 .41 .44 to .51 .53 .54 .56 |
 | `butler` | each scheduled task run by hand, the libraries unchanged after, no statement refused | .31 .46 .59 |
-| `resilience` | a refused statement fails its request and no other, under eight clients; a restart keeps everything; a held guide write (the purge of ended airings, with the guide denied, then allowed); PostgreSQL restarted under a running server; the password rotated, to one with a space, a quote and a backslash; idle connections parked | .31 .33 .35 .54 .55 .57 .60 .61 .64 |
-| `upgrade` | with `--from`: what the old server held is all there, and the new server's migrations are recorded in the library and in the guide | |
+| `resilience` | a refused statement fails its request and no other, under eight clients; a restart keeps everything; a held guide write (the purge of ended airings, with the guide denied, then allowed); PostgreSQL restarted under a running server, and what its first requests after that are answered; the password rotated, to one with a space, a quote and a backslash; PostgreSQL stopped for a minute under four clients, with no answer in that minute listing a library or the guide short and every route answering again after it, the guide's with what the guide held; the guide's own connection lost while the role may not log in, and made again when it may; sessions ended inside a transaction while a library is made and removed, with no half of one left; idle connections parked | .31 .33 .35 .54 .55 .57 .60 .61 .64 |
+| `upgrade` | with `--from`: what the old server held is all there, and the new server's migrations are recorded in the library and in the guide; across 1.43.6's migration `202611021200`, the old server left analysed items with an AAC stream and no profile and the new one leaves none | |
 
 ## Known gaps
 
@@ -123,6 +124,7 @@ Faults the suite found on `main` that are not fixed. Each is a check marked
 | `state.next-episode` | On Deck never lists a show's next episode (fixed on the unmerged branch `upstream-compare-2026-11-26`) |
 | `state.auto-select` | a fresh server picks a subtitle for every film that has one: `schema/seed_data.sql` seeds the first account's `auto_select_audio` and `auto_select_subtitle` as `1`, where Plex's own first start stores `'t'` and reads it as off |
 | `resilience.clean-stop` | the server never exits when its container is stopped and is killed when the grace runs out: `subreaper` forwards SIGTERM to its own process group, itself included, without end |
+| `resilience.reconnect` | after PostgreSQL has come back, the first request on each pooled connection is answered 500: the shim finds the session gone while it steps the statement, reports that, and opens another for the next request. Sixteen clients at once find them all inside `resilience.postgres-restart`'s window, so no later check meets one |
 
 ## Not covered, and why
 
@@ -178,12 +180,21 @@ def browse_sorts(ctx):
 ```sh
 # the release in use first, then the tree on the new release, on the same database
 python3 scripts/e2e/run.py all --from <the image in use> --plex-version <new> --expect-migration <version>
-# what the new release itself answers
+# what the new release itself answers, fresh and on the old release's database
 make e2e-stock E2E_STOCK=<new>
+python3 scripts/e2e/run.py all --stock <new> --from <old>
 ```
 
 The first is the upgrade as a deployment meets it: the old server's database
 and configuration, the new server's migrations run through the shim, then
 every check on the result. The second re-calibrates the suite: a check that
 fails against the new stock server is an expectation to change, not a fault
-in the shim.
+in the shim. The third is the same upgrade with no shim: what its migrations
+do to a library, to hold the first against.
+
+Two things the checks do not say by themselves, and 1.43.6.11212 needed
+both: which statements are new (PostgreSQL's log of a whole run on each
+release, each statement reduced to its shape, and the two lists compared),
+and what a statement that never reaches PostgreSQL costs. Plex's one
+statement that begins with WITH ran on the shadow database for as long as the
+shim has existed, and no log said so: `scan.album-cover` is what it took.

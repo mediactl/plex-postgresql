@@ -13,6 +13,8 @@ mod db_to_pool;
 mod fork;
 #[path = "tests/globals.rs"]
 mod globals;
+#[path = "tests/handle_session.rs"]
+mod handle_session;
 #[path = "tests/hash_sqlstate.rs"]
 mod hash_sqlstate;
 #[path = "tests/park.rs"]
@@ -29,10 +31,10 @@ mod pool_slot;
 mod reaper;
 #[path = "tests/registry.rs"]
 mod registry;
-#[path = "tests/slot_leaks.rs"]
-mod slot_leaks;
 #[path = "tests/session.rs"]
 mod session;
+#[path = "tests/slot_leaks.rs"]
+mod slot_leaks;
 #[path = "tests/sqlstate.rs"]
 mod sqlstate;
 #[path = "tests/tls_cache.rs"]

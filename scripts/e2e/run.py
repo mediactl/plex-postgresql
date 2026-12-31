@@ -3,7 +3,7 @@
 
     run.py all [group...]       a fresh rig, every check, the logs, the rig removed
     run.py up                   a fresh rig, left running
-    run.py test [group...]      the checks against the rig that is up
+    run.py test [group...]      the checks against the rig that is up; a check's id (group.name) asks for that one
     run.py logs                 the rig's logs, into the output directory
     run.py down                 remove the rig and its volumes
     run.py list                 every check, with the CHANGELOG entries it holds
@@ -15,7 +15,9 @@ Options (before or after the command's arguments):
     --from IMAGE         start on this image first (the release in use), then move to --image on the
                          same database and configuration: the upgrade, and every check again after it
     --stock VERSION      run against plexinc/pms-docker:VERSION with no shim and no PostgreSQL; only the
-                         checks that ask what Plex itself answers run, which is what shows they are Plex's
+                         checks that ask what Plex itself answers run, which is what shows they are Plex's.
+                         With --from VERSION it starts on that stock release first: what Plex's own
+                         upgrade does, on SQLite
     --expect-migration V a schema_migrations version the server under test must have recorded (repeatable)
     --keep               leave the rig up after `all`
 
@@ -163,6 +165,9 @@ def upgrade(opts, groups):
     """The release in use first, then the image under test on the same
     database and configuration, and every check again after the move."""
     new = build(opts)
+    stock = bool(opts["stock"])
+    if stock and "/" not in opts["from"]:
+        opts["from"] = "plexinc/pms-docker:" + opts["from"]  # with --stock, --from is the stock release to start on
     state = up(opts, image=opts["from"])
     out = out_dir()
     for part in ("before", "after"):
@@ -173,7 +178,7 @@ def upgrade(opts, groups):
     before = test([g for g in suite.BEFORE_UPGRADE if not groups or g in groups] + ["gate"], os.path.join(out, "before"), old)
     kept = suite.snapshot(context(old, os.path.join(out, "before")))
     started = time.time()
-    rig.plex_up(new, MEDIA)
+    rig.plex_up(new, MEDIA, stock=stock)
     with open(STORE) as f:
         store = json.load(f)
     store["started"] = started
@@ -185,6 +190,13 @@ def upgrade(opts, groups):
     print("\n== after the upgrade: %s (Plex %s)" % (new, state["version"]), flush=True)
     harness.Plex("http://127.0.0.1:%d" % rig.PORT).wait_up(900)
     after = test(groups, os.path.join(out, "after"), state)
+    # The verdict is on the image under test. What failed on the old image and
+    # passes on the new one is what the upgrade mends: said, and not counted.
+    passes = {r.check.id for r in after if r.status == "pass"}
+    for r in before:
+        if r.status == "FAIL" and r.check.id in passes:
+            r.status = "mended"
+            print("mended  %s: failed before the upgrade, passes after it: %s" % (r.check.id, r.detail.splitlines()[0][:200]), flush=True)
     return before + after
 
 

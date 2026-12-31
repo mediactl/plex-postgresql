@@ -20,7 +20,7 @@
 # VERSION). A build argument, so an upgrade can run the last release beside
 # the next on one shim build and one database:
 #   docker build -f Dockerfile.standalone --build-arg PLEX_VERSION=<old> ...
-ARG PLEX_VERSION=1.43.5.11079-b3b13e506
+ARG PLEX_VERSION=1.43.6.11212-fa660d0cd
 
 # ============================================================================
 # Stage 1: Build the shim on Alpine (musl libc - matches Plex's bundled musl)
@@ -73,7 +73,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # above): an unpinned tag let the rig test a different server than the one
 # deployed. 1.43.5.11029 runs one migration past 1.43.4.10903,
 # 202609141200, which changes no schema; 1.43.5.11079 adds none, and its
-# SQL text and SQLite imports are 11029's byte for byte.
+# SQL text and SQLite imports are 11029's byte for byte. 1.43.6.11212 runs
+# one more, 202611021200, which changes no schema either: it marks every
+# analysed item whose AAC stream has no profile as not analysed, for the
+# analysis that now reads one (CHANGELOG).
 FROM plexinc/pms-docker:${PLEX_VERSION}
 
 # Install minimal runtime dependencies

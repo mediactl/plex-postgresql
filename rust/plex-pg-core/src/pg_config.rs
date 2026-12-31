@@ -89,6 +89,16 @@ pub(crate) fn is_sqlite_passthrough_str(sql: &str) -> bool {
         // what Plex sees on any library nothing has analyzed.
         || lower.contains("sqlite_stat1")
         || lower.contains("sqlite_stat4")
+        // The temp schema's own catalog. SQLite reads it with sqlite3_exec,
+        // which is interposed like any caller's, whenever it prepares a
+        // statement on a handle whose temp schema changed (the search index's
+        // rebuild makes and drops temp.tokenizer in the shadow). Sent to
+        // PostgreSQL it was `relation "temp.sqlite_temp_master" does not
+        // exist`, the prepare failed with "SQL logic error", and Plex's
+        // library updater stopped on it (found on the 1.43.6.11212 upgrade
+        // run, 2026-12-30, under the statement `cte` now routes).
+        || lower.contains("sqlite_temp_master")
+        || lower.contains("sqlite_temp_schema")
 }
 
 /// Whether the statement is database maintenance that produces no rows.
@@ -211,11 +221,11 @@ pub(crate) fn is_ddl_str(sql: &str) -> bool {
     lower.starts_with("alter") || lower.starts_with("create") || lower.starts_with("drop")
 }
 
-/// Returns true if the SQL is a read operation (SELECT).
+/// Returns true if the SQL is a read operation: a SELECT, or a WITH clause
+/// and its SELECT (`cte`, which says why and what is left out).
 pub(crate) fn is_read_operation_str(sql: &str) -> bool {
-    strip_leading_ws_and_sql_comments(sql)
-        .to_ascii_lowercase()
-        .starts_with("select")
+    let lower = strip_leading_ws_and_sql_comments(sql).to_ascii_lowercase();
+    lower.starts_with("select") || (lower.starts_with("with") && crate::cte::reads_library(sql))
 }
 
 /// Parse a comma-separated string of millisecond delays.
@@ -1000,6 +1010,46 @@ mod tests {
     fn read_case_insensitive() {
         assert!(is_read_operation_str("select * from t"));
         assert!(is_read_operation_str("Select * From t"));
+    }
+
+    #[test]
+    fn passthrough_sqlites_temp_catalog() {
+        // As SQLite writes it when it loads a handle's temp schema.
+        assert!(is_sqlite_passthrough_str(
+            "SELECT*FROM\"temp\".sqlite_temp_master ORDER BY rowid"
+        ));
+        assert!(is_sqlite_passthrough_str(
+            "SELECT name FROM temp.sqlite_temp_schema"
+        ));
+        assert!(is_sqlite_passthrough_str(
+            "SELECT*FROM\"main\".sqlite_master ORDER BY rowid"
+        ));
+        assert!(!is_sqlite_passthrough_str("SELECT * FROM metadata_items"));
+    }
+
+    #[test]
+    fn read_with_clause_before_a_select() {
+        // Plex's one library statement that begins with WITH.
+        assert!(is_read_operation_str(
+            "WITH RECURSIVE media_item_of(n) AS (SELECT ? UNION SELECT id from metadata_items, media_item_of WHERE metadata_items.parent_id = media_item_of.n limit ?) SELECT id from metadata_items WHERE metadata_items.id IN media_item_of and metadata_items.metadata_type in (13)"
+        ));
+        assert!(is_read_operation_str(
+            "  with a as (select 1) select * from a"
+        ));
+    }
+
+    #[test]
+    fn read_with_clause_before_a_write_or_sqlites_own() {
+        assert!(!is_read_operation_str(
+            "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a"
+        ));
+        assert!(!is_write_operation_str(
+            "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a"
+        ));
+        assert!(!is_read_operation_str(
+            "WITH RECURSIVE pages(page) AS (SELECT ?1 UNION SELECT child FROM sqlite_dbptr('getpage()'), pages WHERE pgno=page) SELECT page FROM pages"
+        ));
+        assert!(!is_read_operation_str("WITHDRAW"));
     }
 
     #[test]
