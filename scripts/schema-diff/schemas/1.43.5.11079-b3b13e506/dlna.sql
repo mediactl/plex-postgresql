@@ -1,0 +1,13 @@
+CREATE TABLE object_ids ( "object_id" varchar(255) NOT NULL, "parent_object_id" varchar(255) NOT NULL, "plex_path" varchar(1024) NOT NULL, "plex_parent_path" varchar(1024) NOT NULL, "parent_machine_identifier" varchar(255) NOT NULL, "part" integer NOT NULL, "last_accessed_time_t" BIGINT, "machine_identifier" varchar(255) NOT NULL, PRIMARY KEY (object_id));
+CREATE TABLE remote_servers ( "machine_identifier" varchar(255) PRIMARY KEY NOT NULL, "url" varchar(255) NOT NULL, "access_token" varchar(255) NOT NULL);
+CREATE TABLE short_keys ( "sha_key_id" varchar(64) PRIMARY KEY NOT NULL, "plex_path" varchar(1024) NOT NULL, "plex_key" varchar(1024) NOT NULL, "short_key" varchar(256) NOT NULL, "last_accessed_time_t" BIGINT, "machine_identifier" varchar(255));
+CREATE TABLE version ("version" INTEGER NOT NULL);
+CREATE INDEX "index_object_ids_on_last_accessed_time_t" ON object_ids ("last_accessed_time_t");
+CREATE INDEX "index_object_ids_on_machine_identifier" ON object_ids ("machine_identifier");
+CREATE INDEX "index_object_ids_on_object_id" ON object_ids ("object_id");
+CREATE INDEX "index_object_ids_on_plex_path" ON object_ids ("plex_path");
+CREATE INDEX "index_remote_servers_on_machine_identifier" ON remote_servers ("machine_identifier");
+CREATE INDEX "index_short_keys_on_last_accessed_time_t" ON short_keys ("last_accessed_time_t");
+CREATE INDEX "index_short_keys_on_machine_identifier" ON short_keys ("machine_identifier");
+CREATE INDEX "index_short_keys_on_plex_key" ON short_keys ("plex_key");
+CREATE INDEX "index_short_keys_on_short_key" ON short_keys ("short_key");
